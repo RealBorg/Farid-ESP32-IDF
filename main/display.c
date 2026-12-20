@@ -1,3 +1,4 @@
+#include "policy.h"
 #include "controls.h"
 #include "farid.h"
 #include "pages.h"
@@ -131,6 +132,13 @@ static void render(void)
     }
     cJSON_Delete(o);
 }
+static void sleep_screen(void)
+{
+    off = true;
+    menu = -1;
+    uint8_t cmd[] = {0, 0xae};
+    send_bytes(cmd, sizeof cmd);
+}
 static void press(bool hold)
 {
     if (off) {
@@ -163,20 +171,18 @@ static void press(bool hold)
         uint8_t b[] = {0, 0x81, dim ? 12 : 150};
         send_bytes(b, sizeof b);
     } else if (menu == 4) {
-        off = true;
-        uint8_t b[] = {0, 0xae};
-        send_bytes(b, sizeof b);
+        sleep_screen();
     }
     menu = -1;
 }
 static void display_task(void *arg)
 {
-    int64_t next = 0, last = 0;
+    int64_t next = 0, last = esp_timer_get_time();
     button_t button = {0};
     bool online = false;
     for (;;) {
         int64_t now = esp_timer_get_time();
-        enum gesture event = button_event(&button, !gpio_get_level(0), now);
+        enum gesture event = button_event(&button, !gpio_get_level(0), now, off);
         if (event != NONE) {
             press(event == HOLD);
             next = 0;
@@ -186,6 +192,8 @@ static void display_task(void *arg)
             menu = -1;
             next = 0;
         }
+        if (!off && expired(now - last, display_timeout(), button.raw || button.stable))
+            sleep_screen();
         if (!off && now >= next) {
             if (!online)
                 online = init();

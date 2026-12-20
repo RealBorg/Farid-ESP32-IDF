@@ -9,3 +9,5 @@ dns,data,string,192.168.1.1
 gps_baud,data,u32,115200
 pps,data,u8,1
 calibration_us,data,i32,0
+home_latitude,data,string,
+home_longitude,data,string,

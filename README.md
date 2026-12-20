@@ -68,6 +68,42 @@ after writing if needed. Repeat only the provisioning command for settings
 changes. Use `idf.py -p /dev/ttyACM0 app-flash` for subsequent firmware
 updates with the same layout. A full flash erase destroys both settings and state.
 
+## HOME and battery profiles
+
+Append these two rows to an older device CSV and replace the example values
+with your own signed decimal degrees. Keep your coordinates private.
+
+```csv
+home_latitude,data,string,48.2082
+home_longitude,data,string,16.3738
+```
+
+Leave both values empty or omit both rows to keep normal station reconnect
+behavior. Old NVS configurations work unchanged. With HOME set and Wi-Fi
+credentials present, the station starts normally. A valid GGA fix no older
+than three seconds controls these transitions.
+
+- At or within 100 m, enable the station and reconnect.
+- Beyond 100 m, retain an active connection. Stop Wi-Fi on disconnect or
+  if already disconnected. NMEA, the OLED and track recording continue.
+- Without a fresh fix, keep the radio in its current power state. An enabled
+  station keeps trying to reconnect. A stopped station waits for a HOME fix.
+
+The V4.3 samples ADC1 GPIO1 every ten seconds with GPIO37 high during the
+measurement. Eight calibrated readings are averaged using the nominal 4.9:1
+divider. Check the reported voltage against a meter on your board.
+
+| Battery | CPU | OLED idle timeout |
+| --- | --- | --- |
+| At least 4.1 V | 160 MHz | 300 s |
+| Below 4.1 V | 80 MHz | 30 s |
+
+Invalid readings retain the last valid profile, initially 80 MHz and 30 s.
+The timeout counts from the last button action. When off, the first press
+only wakes the display, even if held. SYS STAT and `/sys_stat.json` report
+voltage, actual CPU speed, timeout, Wi-Fi state and distance when available.
+The HOME coordinates are not served as configuration fields.
+
 ## Hardware
 
 | L76K connection | ESP32-S3 GPIO |
@@ -173,8 +209,8 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
 - The receiver task owns all estimator state. Readers take a short protected
   copy. No socket calls or floating-point work occur in the capture ISR.
 - MCPWM latches GPIO41 rising edges. A software capture during startup relates the free-running counter to esp_timer. The task resolves
-  rollover against monotonic time. Keep dynamic clock scaling and light sleep
-  disabled. If software alignment times out or spans over 100 µs, the board
+  rollover against monotonic time. CPU speed is fixed within each battery profile. APB stays at 80 MHz
+  and light sleep stays disabled. If software alignment times out or spans over 100 µs, the board
   continues with NMEA. Check the logged window against a physical reference.
 - GGA completion is timed in the UART task. The parser checks checksums and
   dates (2020–2099), accounts for sentence wire time, and uses the dated

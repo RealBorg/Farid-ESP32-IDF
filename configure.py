@@ -11,6 +11,8 @@ import sys
 import tempfile
 
 SCHEMA = dict.fromkeys("ssid password ip netmask gateway dns".split(), "string")
+HOME = {"home_latitude": 90, "home_longitude": 180}
+SCHEMA.update(dict.fromkeys(HOME, "string"))
 SCHEMA.update(gps_baud="u32", pps="u8", calibration_us="i32")
 
 
@@ -28,8 +30,16 @@ def validate(path):
             if any(c in value for c in "\0\r\n"):
                 raise ValueError(f"invalid character in {key}")
             values[key] = value
+    if not values.keys() & HOME.keys():  # Pre-HOME CSV
+        values.update(dict.fromkeys(HOME, ""))
     if values.keys() != SCHEMA.keys():
         raise ValueError("missing fields: " + ", ".join(SCHEMA.keys() - values.keys()))
+    if any(values[key] for key in HOME):
+        for key, limit in HOME.items():
+            value = values[key]
+            if (len(value) > 31 or not re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]+)?", value)
+                    or not -limit <= float(value) <= limit):
+                raise ValueError(f"set both HOME coordinates in decimal degrees ({key} ±{limit})")
     if len(values["ssid"].encode()) > 32:
         raise ValueError("SSID exceeds 32 bytes")
     password = values["password"]

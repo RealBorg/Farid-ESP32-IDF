@@ -43,3 +43,4 @@ void radio_start(void);
 void radio_data(cJSON *obj, bool stats);
 bool radio_send(const char *text, unsigned addr, unsigned net);
 void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache);
+bool current_position(position_t *out);

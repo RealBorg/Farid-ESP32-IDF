@@ -7,8 +7,8 @@ typedef struct {
     int64_t change, down;
     bool raw, stable, held;
 } button_t;
-enum gesture { NONE, CLICK, HOLD };
-static inline enum gesture button_event(button_t *b, bool pushed, int64_t now)
+enum gesture { NONE, CLICK, HOLD, WAKE };
+static inline enum gesture button_event(button_t *b, bool pushed, int64_t now, bool asleep)
 {
     if (b->raw != pushed) {
         b->raw = pushed;
@@ -18,7 +18,9 @@ static inline enum gesture button_event(button_t *b, bool pushed, int64_t now)
         b->stable = b->raw;
         if (b->stable) {
             b->down = b->change;
-            b->held = false;
+            b->held = asleep;
+            if (asleep)
+                return WAKE; // Consume both hold and release for this press.
         } else if (!b->held)
             return b->change - b->down > 500000 ? HOLD : CLICK;
     }

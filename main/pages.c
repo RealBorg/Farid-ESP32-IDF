@@ -85,6 +85,16 @@ cJSON *page_data(int page, daily_t cache[2])
         char ip[16];
         snprintf(ip, sizeof ip, IPSTR, IP2STR(&a));
         STR("ip", a.addr ? ip : "offline");
+        int mv = battery_mv(), meters = home_distance();
+        if (mv)
+            NUM("battery_v", mv / 1000.);
+        else
+            cJSON_AddNullToObject(o, "battery_v");
+        NUM("cpu_mhz", cpu_mhz());
+        NUM("display_timeout_s", display_timeout());
+        STR("wifi", wifi_enabled() ? "STA" : "off");
+        if (meters >= 0)
+            NUM("home_m", meters);
         NUM("uptime_s", now / SECOND);
         NUM("heap_free", esp_get_free_heap_size());
         NUM("internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -95,7 +105,7 @@ cJSON *page_data(int page, daily_t cache[2])
         STR("board", "Heltec V4.3");
         STR("cpu", "ESP32-S3");
         STR("idf", esp_get_idf_version());
-        NUM("cpu_mhz", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        NUM("cpu_mhz", cpu_mhz());
         NUM("reset_reason", esp_reset_reason());
         break;
     case LOG: {

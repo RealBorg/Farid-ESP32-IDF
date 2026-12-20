@@ -1,6 +1,8 @@
-#include "settings.h"
+#include "farid.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include <stdlib.h>
+#include <math.h>
 
 #ifdef CONFIG_FARID_PPS
 #define DEFAULT_PPS 1
@@ -8,6 +10,28 @@
 #define DEFAULT_PPS 0
 #endif
 settings_t settings = {.baud = 115200, .pps = DEFAULT_PPS};
+
+static bool read_home(nvs_handle_t h, settings_t *s)
+{
+    char lat[32] = {0}, lon[32] = {0}, *end;
+    size_t n = sizeof lat, m = sizeof lon;
+    esp_err_t a = nvs_get_str(h, "home_latitude", lat, &n);
+    esp_err_t b = nvs_get_str(h, "home_longitude", lon, &m);
+    if (a == ESP_ERR_NVS_NOT_FOUND && b == ESP_ERR_NVS_NOT_FOUND)
+        return true;
+    if (a || b)
+        return false;
+    if (!*lat && !*lon)
+        return true;
+    s->home_latitude = strtod(lat, &end);
+    if (end == lat || *end || !(fabs(s->home_latitude) <= 90))
+        return false;
+    s->home_longitude = strtod(lon, &end);
+    if (end == lon || *end || !(fabs(s->home_longitude) <= 180))
+        return false;
+    s->home_set = true;
+    return true;
+}
 
 static bool read_config(nvs_handle_t h, settings_t *s)
 {
@@ -31,6 +55,8 @@ static bool read_config(nvs_handle_t h, settings_t *s)
         nvs_get_i32(h, "calibration_us", &s->calibration) || s->calibration < -250000 ||
         s->calibration > 250000)
         return false;
+    if (!read_home(h, s))
+        note("Invalid HOME ignored");
     if (!ip[0])
         return true;
     s->dns.ip.type = ESP_IPADDR_TYPE_V4;

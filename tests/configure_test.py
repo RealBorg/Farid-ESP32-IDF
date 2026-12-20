@@ -28,4 +28,13 @@ check(static.replace("115200", "0"), False)
 check(static.replace("u8,1", "u8,2"), False)
 check(static + "ssid,data,string,extra\n", False)
 check(static.replace("password,data", "password,file"), False)
+old = template.split("home_latitude,")[0]
+check(old, True)
+check(old + "home_latitude,data,string,48.2\n", False)
+for lat, lon, valid in (("48.2082", "16.3738", True), ("0", "0", True),
+                        ("-90", "-180", True), ("90", "180", True),
+                        ("", "12", False), ("0", "", False),
+                        ("90.1", "0", False), ("0", "-181", False),
+                        ("nan", "0", False), ("10", "inf", False)):
+    check(old + f"home_latitude,data,string,{lat}\nhome_longitude,data,string,{lon}\n", valid)
 print("Provisioning tests passed")

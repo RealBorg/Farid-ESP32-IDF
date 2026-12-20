@@ -1,3 +1,5 @@
+#include "policy.h"
+#include <stdatomic.h>
 #include "farid.h"
 #include "pages.h"
 #include "esp_event.h"
@@ -77,15 +79,64 @@ static esp_err_t status(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, body, n);
 }
+// The IDF event loop owns link state and all stop/start/reconnect decisions.
+static ESP_EVENT_DEFINE_BASE(HOME_EVENT);
+static atomic_bool enabled;
+static atomic_int distance = -1;
+static bool connected, connecting;
+bool wifi_enabled(void)
+{
+    return enabled;
+}
+int home_distance(void)
+{
+    return distance;
+}
+
+void network_poll(void)
+{
+    if (settings.home_set)
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_post(HOME_EVENT, 0, NULL, 0, 0));
+}
+
 static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == IP_EVENT) {
         ip_event_got_ip_t *ip = data;
         station_ip(ip->ip_info.ip.addr);
         ESP_LOGI("wifi", "http://" IPSTR "/time_stat.json", IP2STR(&ip->ip_info.ip));
-    } else if (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED) {
+        return;
+    }
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_CONNECTED) {
+            connected = true;
+            connecting = false;
+            return;
+        }
+        if (id != WIFI_EVENT_STA_START && id != WIFI_EVENT_STA_DISCONNECTED)
+            return;
+        connected = connecting = false;
         station_ip(0);
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+        if (!enabled)
+            return;
+    }
+    position_t p;
+    bool valid = settings.home_set && current_position(&p);
+    double meters =
+        valid ? distance_m(p.lat, p.lon, settings.home_latitude, settings.home_longitude) : -1;
+    distance = valid ? (int)lround(meters) : -1;
+    bool run = want_wifi(locate(valid, meters), enabled, connected);
+    if (run != enabled) {
+        esp_err_t err = run ? esp_wifi_start() : esp_wifi_stop();
+        if (ESP_ERROR_CHECK_WITHOUT_ABORT(err) == ESP_OK) {
+            enabled = run;
+            connecting = false;
+            if (run)
+                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
+            note("Wi-Fi %s at %d m", run ? "on" : "off", home_distance());
+        }
+    } else if (run && !connected && !connecting) {
+        connecting = ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect()) == ESP_OK;
     }
 }
 void network_start(void)
@@ -110,6 +161,8 @@ void network_start(void)
     memcpy(cfg.sta.password, settings.password, sizeof cfg.sta.password);
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+    ESP_ERROR_CHECK(esp_event_handler_register(HOME_EVENT, 0, events, NULL));
+    enabled = true;
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(serve, "ntp", 4096, NULL, 16, NULL, 1) == pdPASS

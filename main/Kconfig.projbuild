@@ -1,4 +1,9 @@
 menu "FARID"
+    config FARID_POWER_POLICY
+        bool
+        default y
+        depends on SOC_PM_SUPPORTED && !FREERTOS_SMP
+        select PM_ENABLE
     config FARID_BIAS_MS
         int "Uncalibrated NMEA bias uncertainty (ms, three sigma)"
         range 1 1000

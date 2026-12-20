@@ -11,18 +11,31 @@ void app_main(void)
 {
     ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
     load_settings();
+    battery_sample();
     stream_init();
     receiver_start();
     display_start();
     radio_start();
-    if (settings.ssid[0] && ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_init()) == ESP_OK)
+    bool network = settings.ssid[0] && ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_init()) == ESP_OK;
+    if (network)
         network_start();
     else
         ESP_LOGW("farid", "Receiver only: provision Wi-Fi with configure.py");
+    int64_t sample = esp_timer_get_time() + 10 * SECOND, save = esp_timer_get_time() + 900 * SECOND;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(900000));
-        mapping_t m = snapshot();
-        if (fresh(m, esp_timer_get_time()))
-            save_clock(m);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (network)
+            network_poll();
+        int64_t now = esp_timer_get_time();
+        if (now >= sample) {
+            battery_sample();
+            sample = now + 10 * SECOND;
+        }
+        if (now >= save) {
+            mapping_t m = snapshot();
+            if (fresh(m, esp_timer_get_time()))
+                save_clock(m);
+            save = now + 900 * SECOND;
+        }
     }
 }
