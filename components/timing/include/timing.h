@@ -41,6 +41,9 @@ void calibrate(receiver_t *r, int us, int64_t tick);
 void pulse(receiver_t *r, int64_t tick);
 size_t valid_nmea(const char *line, size_t len);
 bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick);
+#define NTP_PRECISION (-15)
+uint32_t dispersion_fixed(const mapping_t *m, int64_t tick);
+int64_t dispersion_us(const mapping_t *m, int64_t tick);
 #define CLIENTS 16
 typedef struct {
     uint32_t ip;

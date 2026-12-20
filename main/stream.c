@@ -245,8 +245,6 @@ void navigation(int page, cJSON *o, position_t *pos)
     }
     if (page == GNSS || page == NAV_STAT) {
         cJSON_AddNumberToObject(o, "gps_baud", snapshot().baud);
-        cJSON_AddNumberToObject(o, "uart_bytes", uart_count());
-        cJSON_AddNumberToObject(o, "valid_nmea", nmea_count());
         cJSON_AddNumberToObject(o, "queue_drops", atomic_load(&drops));
         cJSON_AddNumberToObject(o, "tcp_clients", atomic_load(&connected));
     }

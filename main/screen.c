@@ -33,10 +33,10 @@ static void unavailable(screen_t *v)
 static void astro_row(char *line, const char *label, const char *utc, double az, double el)
 {
     if (!isfinite(az) || !isfinite(el)) {
-        snprintf(line, 26, "%-6s --:--Z   --   --", label);
+        snprintf(line, 26, "%-6s --:--   --   --", label);
         return;
     }
-    snprintf(line, 30, "%-6.6s %.5sZ %3d° %3d°", label, utc, (int)lround(az) % 360, (int)lround(el));
+    snprintf(line, 30, "%-6.6s %.5s %3d° %3d°", label, utc, (int)lround(az) % 360, (int)lround(el));
 }
 static void dop(char *out, double value)
 {
@@ -134,13 +134,16 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         LINE(2, "IP: %.15s [%.3s]", text(o, "ip"), text(o, "wifi"));
         const char *ssid = text(o, "ssid");
         LINE(3, "SSID: %.19s", ssid);
-        if (strlen(ssid) > 19)
-            LINE(4, "      %.13s", ssid + 19);
+        int y = 4;
+        if (strlen(ssid) > 19) {
+            LINE(y, "      %.13s", ssid + 19);
+            y++;
+        }
         if (isfinite(number(o, "battery_v")))
-            LINE(5, "BAT: %.3fV", number(o, "battery_v"));
+            LINE(y, "BAT: %.3fV", number(o, "battery_v"));
         else
-            LINE(5, "BAT: --");
-        LINE(6, "VER: %.20s", text(o, "version"));
+            LINE(y, "BAT: --");
+        LINE(y + 1, "VER: %.20s", text(o, "version"));
         return;
     }
     case LOG: {
@@ -159,28 +162,56 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         return;
     case RADIO_STAT:
         LINE(0, "%s", text(o, "profile"));
-        LINE(2, "RX: %s TX: %s", text(o, "rx_state"), text(o, "tx_state"));
-        LINE(4, "TX Power: %.0f dBm", number(o, "tx_dbm"));
-        LINE(5, "          %.1f mW", number(o, "tx_mw"));
+        LINE(1, "RX: %s", text(o, "rx_state"));
+        LINE(2, "TX: %s %.0fdBm %.0fmW", text(o, "tx_state"), number(o, "tx_dbm"),
+             number(o, "tx_mw"));
         return;
     case SKY:
     case TRACK:
         table(v, cJSON_GetObjectItem(o, page == SKY ? "satellites" : "recent"), page == SKY, cycle);
         return;
-    case DETAIL:
-        LINE(0, "%s", text(o, "source"));
-        LINE(1, "UART %.0f baud", number(o, "baud"));
-        LINE(2, "NMEA %.0f", number(o, "NMEA"));
-        LINE(3, "PPS pairs %.0f", number(o, "PPS pairs"));
-        LINE(4, "Uncertainty %.0f us", number(o, "error us"));
-        LINE(5, "Frequency %.0f ppb", number(o, "rate ppb"));
+    case DETAIL: {
+        unsigned baud = (unsigned)number(o, "baud");
+        LINE(0, "%u.%03u BPS", baud / 1000, baud % 1000);
+        const char *keys[] = {"nmea", "sat", "fix", "pps", "ntp"};
+        const char *tags[] = {"[NMEA]", "[SAT]", "[FIX]", "[PPS]", "[NTP]"};
+        int y = 0;
+        for (int i = 0; i < 5; i++) {
+            if (!cJSON_IsTrue(cJSON_GetObjectItem(o, keys[i])))
+                continue;
+            if (strlen(v->rows[y]) + 1 + strlen(tags[i]) > 25)
+                y++;
+            if (v->rows[y][0])
+                strcat(v->rows[y], " ");
+            strcat(v->rows[y], tags[i]);
+        }
+        y++;
+        LINE(y, "Precision: %.0f", number(o, "precision"));
+        if (isfinite(number(o, "dispersion_us")))
+            LINE(y + 1, "Dispersion: %.0fus", number(o, "dispersion_us"));
+        else
+            LINE(y + 1, "Dispersion: --");
+        LINE(y + 2, "Freq corr: %.0f ppb", number(o, "frequency_ppb"));
+        if (isfinite(number(o, "latency_us"))) {
+            LINE(y + 3, "NMEA latency: %.0fus", number(o, "latency_us"));
+            LINE(y + 4, "Wire delay: %.0fus", number(o, "wire_us"));
+        } else
+            LINE(y + 3, "NMEA latency: --");
         return;
+    }
     case NAV: {
         double lat = number(o, "latitude"), lon = number(o, "longitude");
         LINE(0, "%.6f %c", fabs(lat), lat < 0 ? 'S' : 'N');
         LINE(1, "%.6f %c", fabs(lon), lon < 0 ? 'W' : 'E');
-        LINE(6, "%.0f m  %.0f km/h  %.0f°", number(o, "altitude_m"), number(o, "km_h"),
-             fmod(round(number(o, "course")), 360.));
+        double altitude = number(o, "altitude_m"), speed = number(o, "km_h");
+        double course = fmod(round(number(o, "course")), 360.);
+        const char *clock = text(o, "clock");
+        // The UTF-8 degree sign occupies two bytes but one display cell.
+        int bytes = snprintf(v->rows[6], sizeof v->rows[6], "%.0fm %.0fkm/h %.0f° %.8s", altitude,
+                             speed, course, clock);
+        if (bytes > 26)
+            snprintf(v->rows[6], sizeof v->rows[6], "%.0fm %.0fkm/h %.0f° %.5s", altitude, speed,
+                     course, clock);
         return;
     }
     case NAV_STAT: {
@@ -228,8 +259,8 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
             LINE(4, "Distance: %u.%03u km", km / 1000, km % 1000);
         if (page == MOON) {
             const char *full = text(o, "full_utc"), *next = text(o, "new_utc");
-            LINE(5, "Full: %s", strlen(full) > 5 ? full + 5 : full);
-            LINE(6, "New:  %s", strlen(next) > 5 ? next + 5 : next);
+            LINE(5, "Full: %.11s", strlen(full) > 5 ? full + 5 : full);
+            LINE(6, "New:  %.11s", strlen(next) > 5 ? next + 5 : next);
         }
         return;
     }

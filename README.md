@@ -148,6 +148,12 @@ Each page links to its JSON data. `/sys_stat.json` reports `uptime` as a
 duration such as `0d5h17m32s`. See `/sys_log` for the latest seven events, newest first, and
 `/gnss.json` for receiver diagnostics.
 
+TIME STAT shows active receiver and service flags. Dispersion is the NTP
+packet's root dispersion rounded to microseconds. NMEA latency includes
+wire delay, learned receiver latency and the manual calibration offset.
+NAV and astronomy times are UTC. The NAV footer shows current time and
+omits seconds when space is tight.
+
 Position pages show NOT AVAILABLE until the first fix. The last valid
 position stays in RAM when the fix is lost. Its age in seconds appears at top right.
 Only a fresh fix can affect HOME Wi-Fi decisions. NAV shows latitude and

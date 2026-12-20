@@ -53,10 +53,10 @@ int main(void)
     }
     screen_t nav = sample(NAV,
                           "{\"position_age_s\":125,\"latitude\":48.169454,\"longitude\":16.372282,"
-                          "\"altitude_m\":222,\"km_h\":0,\"course\":168}",
+                          "\"altitude_m\":222,\"km_h\":0,\"course\":168,\"clock\":\"20:29:00\"}",
                           0);
     assert(!strcmp(nav.right, "125s") && !strcmp(nav.rows[0], "48.169454 N"));
-    assert(!strcmp(nav.rows[1], "16.372282 E") && !strcmp(nav.rows[6], "222 m  0 km/h  168°"));
+    assert(!strcmp(nav.rows[1], "16.372282 E") && !strcmp(nav.rows[6], "222m 0km/h 168° 20:29:00"));
     uint8_t pixels[1024] = {0};
     draw_position(pixels, &nav);
     for (int i = 0; i < 128; i++)
@@ -71,7 +71,34 @@ int main(void)
                           "\"version\":\"2026-12-20T18:51:21Z\"}",
                           0);
     assert(!strcmp(sys.rows[1], "UP: 0d 0h 14m 06s"));
-    assert(!strcmp(sys.rows[6], "VER: 2026-12-20T18:51:21Z"));
+    assert(!strcmp(sys.rows[5], "VER: 2026-12-20T18:51:21Z"));
+    screen_t detail =
+        sample(DETAIL,
+               "{\"baud\":115200,\"nmea\":true,\"sat\":true,\"fix\":true,\"pps\":true,\"ntp\":true,"
+               "\"precision\":-15,\"dispersion_us\":15,\"frequency_ppb\":1818,\"latency_us\":4100,"
+               "\"wire_us\":3645}",
+               0);
+    assert(!strcmp(detail.rows[0], "115.200 BPS [NMEA] [SAT]"));
+    assert(!strcmp(detail.rows[1], "[FIX] [PPS] [NTP]"));
+    assert(!strcmp(detail.rows[2], "Precision: -15"));
+    assert(!strcmp(detail.rows[3], "Dispersion: 15us"));
+    assert(strstr(detail.rows[4], "1818 ppb"));
+    assert(!strcmp(detail.rows[5], "NMEA latency: 4100us"));
+    assert(!strcmp(detail.rows[6], "Wire delay: 3645us"));
+    screen_t early =
+        sample(DETAIL, "{\"baud\":9600,\"nmea\":true,\"precision\":-15,\"frequency_ppb\":0}", 0);
+    assert(!strcmp(early.rows[0], "9.600 BPS [NMEA]"));
+    assert(!strcmp(early.rows[2], "Dispersion: --"));
+    screen_t radio =
+        sample(RADIO_STAT,
+               "{\"profile\":\"868 MHz SF7 BW125 "
+               "4/5\",\"rx_state\":\"Ready\",\"tx_state\":\"Ready\",\"tx_dbm\":14,\"tx_mw\":25.12}",
+               0);
+    assert(!strcmp(radio.rows[1], "RX: Ready") && !strcmp(radio.rows[2], "TX: Ready 14dBm 25mW"));
+    screen_t wide = sample(
+        SYSTEM,
+        "{\"ssid\":\"01234567890123456789012345678901\",\"version\":\"2026-12-20T18:51:21Z\"}", 0);
+    assert(wide.rows[4][0] && strstr(wide.rows[5], "BAT:") && strstr(wide.rows[6], "VER:"));
     screen_t log =
         sample(LOG, "{\"events\":[\"first\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}", 17);
     assert(!strcmp(log.rows[0], "first") && !strcmp(log.rows[6], "7"));
@@ -84,10 +111,12 @@ int main(void)
         coordinates(page, o, here, 1797768000, cache);
         screen_t astro;
         layout(&astro, page, o, 0);
-        assert(strstr(astro.rows[0], "12:00Z") && strstr(astro.rows[2], "180°"));
+        assert(strstr(astro.rows[0], "12:00") && strstr(astro.rows[2], "180°"));
+        for (int i = 0; i < 7; i++)
+            assert(!strchr(astro.rows[i], 'Z'));
         if (page == MOON) {
-            assert(!strcmp(astro.rows[5], "Full: 12-24T01:28Z"));
-            assert(!strcmp(astro.rows[6], "New:  01-07T20:24Z"));
+            assert(!strcmp(astro.rows[5], "Full: 12-24T01:28"));
+            assert(!strcmp(astro.rows[6], "New:  01-07T20:24"));
         }
         cJSON_Delete(o);
     }

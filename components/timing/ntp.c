@@ -13,6 +13,17 @@ static void stamp(uint8_t *p, int64_t us)
     u32(p, us / SECOND + 2208988800ULL);
     u32(p + 4, ((uint64_t)(us % SECOND) << 32) / SECOND);
 }
+// Called only for a fresh clock. Round up to the NTP 16.16 wire format.
+uint32_t dispersion_fixed(const mapping_t *m, int64_t tick)
+{
+    int64_t growth = m->rate_sigma_ppb > 5000 ? 3LL * m->rate_sigma_ppb : 15000;
+    int64_t dispersion = m->uncertainty + ((tick - m->tick) * growth + 999999999) / 1000000000;
+    return (dispersion * 65536 + 999999) / SECOND;
+}
+int64_t dispersion_us(const mapping_t *m, int64_t tick)
+{
+    return (dispersion_fixed(m, tick) * SECOND + 32768) / 65536;
+}
 // One outstanding response per IP, independent of the client's source port.
 bool reply(history_t *h, uint32_t ip, const uint8_t *q, size_t len, mapping_t m, int64_t tick,
            uint8_t out[48], exchange_t *x)
@@ -30,10 +41,8 @@ bool reply(history_t *h, uint32_t ip, const uint8_t *q, size_t len, mapping_t m,
     out[0] = (v << 3) | 4;
     out[1] = 1;
     out[2] = 4;
-    out[3] = (uint8_t)-15;
-    int64_t growth = m.rate_sigma_ppb > 5000 ? 3LL * m.rate_sigma_ppb : 15000;
-    int64_t dispersion = m.uncertainty + ((tick - m.tick) * growth + 999999999) / 1000000000;
-    u32(out + 8, (dispersion * 65536 + 999999) / SECOND);
+    out[3] = (uint8_t)NTP_PRECISION;
+    u32(out + 8, dispersion_fixed(&m, tick));
     memcpy(out + 12, m.source == PPS ? "PPS" : "GPS ", 4);
     stamp(out + 16, m.utc);
     *x = (exchange_t){.rx = utc_at(m, tick), .v4 = v == 4};

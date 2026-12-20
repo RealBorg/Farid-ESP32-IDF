@@ -54,7 +54,9 @@ static esp_err_t status(httpd_req_t *req)
     static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
     mapping_t m = snapshot();
     int64_t now = esp_timer_get_time();
-    char body[768], epoch[32] = "null";
+    char body[832], epoch[32] = "null", dispersion[32] = "null";
+    if (fresh(m, now))
+        snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
     if (m.source)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
     int n = snprintf(
@@ -66,13 +68,13 @@ static esp_err_t status(httpd_req_t *req)
         ",\"raw_offset_us\":%" PRId64 ",\"last_step_us\":%" PRId64 ","
         "\"last_step_tick_us\":%" PRId64 ",\"sample_tick_us\":%" PRId64 ","
         "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
-        "\"uart_bytes\":%" PRIu32 ",\"valid_nmea\":%" PRIu32 ",\"phase_sigma_us\":%" PRIu32
+        "\"precision\":%d,\"dispersion_us\":%s,\"phase_sigma_us\":%" PRIu32
         ",\"frequency_sigma_ppb\":%" PRIu32 "}",
         m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : names[m.source],
         fresh(m, now) ? "true" : "false", epoch, m.source ? now - m.tick : INT64_C(-1), m.ppb,
         m.uncertainty, m.pairs, m.baud, m.wire, m.calibrated ? "true" : "false", m.latency,
-        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, uart_count(),
-        nmea_count(), m.phase_sigma, m.rate_sigma_ppb);
+        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, NTP_PRECISION,
+        dispersion, m.phase_sigma, m.rate_sigma_ppb);
     if (n < 0 || (size_t)n >= sizeof body)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");

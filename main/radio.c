@@ -236,7 +236,7 @@ void radio_data(cJSON *o, bool stats)
     int power = power_dbm;
     cJSON_AddNumberToObject(o, "tx_dbm", power);
     cJSON_AddNumberToObject(o, "tx_mw", pow(10, power / 10.));
-    cJSON_AddStringToObject(o, "profile", "868MHz SF7 BW125 4/5");
+    cJSON_AddStringToObject(o, "profile", "868 MHz SF7 BW125 4/5");
     cJSON_AddNumberToObject(o, "rx", received);
     cJSON_AddNumberToObject(o, "tx", sent);
     cJSON_AddNumberToObject(o, "errors", errors);

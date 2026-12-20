@@ -10,8 +10,10 @@ void stream_start(void);
 void incoming(const char *line, size_t len, int64_t tick);
 void station_ip(uint32_t ip);
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-uint32_t uart_count(void);
-uint32_t nmea_count(void);
+typedef struct {
+    int64_t nmea, signal, fix;
+} activity_t;
+mapping_t receiver_status(activity_t *activity);
 void battery_sample(void);
 int battery_mv(void);
 int display_timeout(void);

@@ -54,7 +54,8 @@ cJSON *page_data(int page, daily_t cache[2])
     cJSON *o = cJSON_CreateObject();
     if (!o)
         return NULL;
-    mapping_t m = snapshot();
+    activity_t activity;
+    mapping_t m = receiver_status(&activity);
     int64_t now = esp_timer_get_time();
     static const char *sources[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
     position_t p;
@@ -76,10 +77,20 @@ cJSON *page_data(int page, daily_t cache[2])
         cJSON_AddBoolToObject(o, "ntp_available", fresh(m, now));
         if (page == DETAIL) {
             NUM("baud", m.baud);
-            NUM("NMEA", nmea_count());
-            NUM("PPS pairs", m.pairs);
-            NUM("error us", m.uncertainty);
-            NUM("rate ppb", m.ppb);
+            cJSON_AddBoolToObject(o, "nmea", activity.nmea && now - activity.nmea <= 2 * SECOND);
+            cJSON_AddBoolToObject(o, "sat",
+                                  activity.signal && now - activity.signal <= 15 * SECOND);
+            cJSON_AddBoolToObject(o, "fix", activity.fix && now - activity.fix <= 2 * SECOND);
+            cJSON_AddBoolToObject(o, "pps", m.source == PPS && fresh(m, now));
+            cJSON_AddBoolToObject(o, "ntp", fresh(m, now) && atomic_load(&station));
+            NUM("precision", NTP_PRECISION);
+            if (fresh(m, now))
+                NUM("dispersion_us", dispersion_us(&m, now));
+            NUM("frequency_ppb", m.ppb);
+            if (m.wire) {
+                NUM("wire_us", m.wire);
+                NUM("latency_us", m.wire + m.latency + settings.calibration);
+            }
         }
         break;
     }
@@ -156,6 +167,14 @@ cJSON *page_data(int page, daily_t cache[2])
             NUM("altitude_m", p.alt);
             NUM("km_h", p.speed);
             NUM("course", p.course);
+            if (page == NAV && m.source) {
+                time_t sec = utc_at(m, now) / SECOND;
+                struct tm t;
+                char clock[9];
+                gmtime_r(&sec, &t);
+                strftime(clock, sizeof clock, "%H:%M:%S", &t);
+                STR("clock", clock);
+            }
         } else if (page != NAV_STAT && m.source)
             coordinates(page, o, p, utc_at(m, now) / 1e6, cache);
     }

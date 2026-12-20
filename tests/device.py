@@ -43,8 +43,10 @@ for page in pages + ["gnss"]:
         assert data["interval_s"] == 60 and len(data["recent"]) <= 6
     if page == "lora":
         assert set(data) == {"messages"}
+    if page in ("time_stat", "gnss", "nav_stat"):
+        assert not {"uart_bytes", "valid_nmea"}.intersection(data)
     if page == "time_stat":
-        print({k: data[k] for k in ("source", "gps_baud", "uart_bytes", "valid_nmea")})
+        print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 assert fetch("nav_track.csv").startswith(b"unix,")
 print("HTTP pages passed")
 with socket.create_connection((host, 2947), timeout=10) as sock:

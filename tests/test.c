@@ -109,6 +109,10 @@ static void packets(void)
     assert(!reply(&h, 1, q, 47, m, 100, p, &x));
     assert(!reply(&h, 1, q, 48, m, 2000101, p, &x));
     assert(reply(&h, 1, q, 48, m, 100, first, &x));
+    assert((int8_t)first[3] == NTP_PRECISION);
+    assert(dispersion_us(&m, 100) == 1007);
+    assert(dispersion_fixed(&m, 100) == first[11]);
+    assert(dispersion_fixed(&m, 100 + SECOND) == 67);
     transmit(first, x, m.utc + 50);
     assert(first[0] == 36 && first[1] == 1 && first[11] == 66 && !memcmp(first + 12, "PPS", 4));
     assert(!memcmp(first + 24, "clientTX", 8));

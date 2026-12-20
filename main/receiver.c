@@ -9,7 +9,6 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <inttypes.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,12 +16,19 @@ static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 static mapping_t published;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
-mapping_t snapshot(void)
+static activity_t activity;
+mapping_t receiver_status(activity_t *out)
 {
     portENTER_CRITICAL(&guard);
     mapping_t m = published;
+    if (out)
+        *out = activity;
     portEXIT_CRITICAL(&guard);
     return m;
+}
+mapping_t snapshot(void)
+{
+    return receiver_status(NULL);
 }
 static QueueHandle_t captures;
 static int64_t origin;
@@ -82,16 +88,6 @@ static void drain_pps(void)
         if (now - t < 1500000 && t <= now + 100)
             pulse(&receiver, t);
     }
-}
-
-static atomic_uint rx_bytes, good;
-uint32_t uart_count(void)
-{
-    return atomic_load(&rx_bytes);
-}
-uint32_t nmea_count(void)
-{
-    return atomic_load(&good);
 }
 
 static bool command(const char *body)
@@ -156,8 +152,6 @@ static void uart_task(void *arg)
                 n += more;
         }
         int64_t now = esp_timer_get_time();
-        if (n > 0)
-            atomic_fetch_add(&rx_bytes, n);
         if (!ready && now >= deadline) {
             tune(next_baud(settings.baud, receiver.baud));
             deadline = now + 3500000;
@@ -179,18 +173,18 @@ static void uart_task(void *arg)
                 used = 0;
                 continue;
             }
-            atomic_fetch_add(&good, 1);
             if (!ready) {
                 ready = acquire();
                 deadline = esp_timer_get_time() + 3500000;
                 used = 0;
                 break;
             }
-            if (sentence(&receiver, line, used, tick)) {
-                portENTER_CRITICAL(&guard);
+            bool changed = sentence(&receiver, line, used, tick);
+            portENTER_CRITICAL(&guard);
+            if (changed)
                 published = receiver.map;
-                portEXIT_CRITICAL(&guard);
-            }
+            activity = (activity_t){tick, receiver.signal, receiver.fixed ? receiver.gga_tick : 0};
+            portEXIT_CRITICAL(&guard);
             incoming(line, used, tick);
             used = 0;
         }
