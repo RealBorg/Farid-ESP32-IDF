@@ -1,6 +1,5 @@
 key,type,encoding,value
 farid,namespace,,
-hostname,data,string,farid-106
 ssid,data,string,
 password,data,string,
 ip,data,string,

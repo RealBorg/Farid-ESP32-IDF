@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-SCHEMA = dict.fromkeys("hostname ssid password ip netmask gateway dns".split(), "string")
+SCHEMA = dict.fromkeys("ssid password ip netmask gateway dns".split(), "string")
 SCHEMA.update(gps_baud="u32", pps="u8", calibration_us="i32")
 
 
@@ -30,8 +30,6 @@ def validate(path):
             values[key] = value
     if values.keys() != SCHEMA.keys():
         raise ValueError("missing fields: " + ", ".join(SCHEMA.keys() - values.keys()))
-    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,30}[a-zA-Z0-9])?", values["hostname"]):
-        raise ValueError("expected a hostname of 1–32 characters")
     if len(values["ssid"].encode()) > 32:
         raise ValueError("SSID exceeds 32 bytes")
     password = values["password"]

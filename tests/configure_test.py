@@ -6,7 +6,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 template = (root / "example.csv").read_text()
-static = template.replace("ip,data,string,", "ip,data,string,192.168.1.106").replace(
+static = template.replace("ip,data,string,", "ip,data,string,192.168.1.107").replace(
     "ssid,data,string,", 'ssid,data,string,"test,ssid"'
 ).replace("9600", "115200").replace("i32,0", "i32,-1200")
 
@@ -22,7 +22,7 @@ def check(data, valid):
 
 check(template, True)
 check(static, True)
-check(static.replace("192.168.1.106", "192.168.2.106"), False)
+check(static.replace("192.168.1.107", "192.168.2.106"), False)
 check(static.replace("115200", "0"), False)
 check(static.replace("u8,1", "u8,2"), False)
 check(static + "ssid,data,string,extra\n", False)

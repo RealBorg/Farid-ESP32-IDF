@@ -53,7 +53,8 @@ Credentials are plaintext both in the CSV and on flash. Keep the template empty.
 
 - Set `ssid` and `password` for 2.4 GHz Wi-Fi. An empty SSID runs GNSS only.
   Missing or unreadable configuration also starts in receiver-only mode.
-- Set `hostname` to a unique host label. An empty `ip` uses DHCP and ignores
+- Use the device IP directly. Remove the `hostname` row from older CSV files.
+  An empty `ip` uses DHCP and ignores
   the remaining IPv4 fields. For static configuration fill in `ip`, `netmask`,
   `gateway` and optionally `dns`. For example change the IP row to
   `ip,data,string,192.168.1.106`. Avoid conflicts with the DHCP pool.

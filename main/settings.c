@@ -19,7 +19,6 @@ static bool read_config(nvs_handle_t h, settings_t *s)
         if (nvs_get_str(h, key, buf, &len) != ESP_OK)                                              \
             return false;                                                                          \
     } while (0)
-    READ_STR("hostname", s->hostname);
     READ_STR("ssid", s->ssid);
     READ_STR("password", s->password);
     READ_STR("ip", ip);
