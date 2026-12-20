@@ -5,6 +5,7 @@ import json
 import operator
 import socket
 import urllib.request
+import urllib.error
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("host")
@@ -20,9 +21,25 @@ pages = ("time time_stat sys_stat sys_stat_2 sys_log lora lora_stat nav nav_ecef
          "nav_eci nav_stat nav_sky nav_track astro_sun astro_moon").split()
 for page in ["", *pages, "lora_send"]:
     assert b"<nav>" in fetch(page), page
-for page in pages + ["gnss", "sys_perf", "crash"]:
+for page in pages:
+    screen = fetch(page + "?screen")
+    assert screen.count(b"\n") in (2, 8), page
+for page in ["sys_perf", "crash"]:
+    try:
+        fetch(page + ".json")
+    except urllib.error.HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError(f"obsolete {page} endpoint still active")
+for page in pages + ["gnss"]:
     data = json.loads(fetch(page + ".json"))
     assert isinstance(data, dict), page
+    if page == "sys_stat":
+        assert data["uptime"].endswith("s")
+    if page == "nav_track":
+        assert data["interval_s"] == 60 and len(data["recent"]) <= 6
+    if page == "lora":
+        assert set(data) == {"messages"}
     if page == "time_stat":
         print({k: data[k] for k in ("source", "gps_baud", "uart_bytes", "valid_nmea")})
 assert fetch("nav_track.csv").startswith(b"unix,")

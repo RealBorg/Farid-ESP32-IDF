@@ -1,3 +1,4 @@
+#include "screen.h"
 #include "policy.h"
 #include "controls.h"
 #include "farid.h"
@@ -50,28 +51,11 @@ static void row(int y, const char *s, bool inverse)
         for (int i = 0; i < 128; i++)
             p[i] ^= 255;
 }
-static void clock_face(const char *iso)
-{
-    char date[11] = {0};
-    memcpy(date, iso, 10);
-    row(1, date, false);
-    int x = 10;
-    for (int i = 11; i < 19; i++) {
-        int id = iso[i] == ':' ? 10 : iso[i] - '0';
-        if (id < 0 || id > 10)
-            return;
-        int w = id == 10 ? 6 : 16;
-        for (int y = 0; y < 4; y++)
-            memcpy(frame + 1 + (2 + y) * 128 + x, digits[id] + y * w, w);
-        x += w;
-    }
-}
 static void render(void)
 {
     memset(frame + 1, 0, 1024);
-    row(0, titles[page], true);
-    char line[80];
     if (menu >= 0) {
+        row(0, titles[page], true);
         if (menu < ACTIONS) {
             for (int i = 0; i < ACTIONS; i++)
                 row(i + 1, i == 1 ? titles[related()] : actions[i], menu == i);
@@ -84,52 +68,17 @@ static void render(void)
     }
     static daily_t cache[2];
     cJSON *o = page_data(page, cache);
-    if (!o)
-        return;
-    cJSON *iso = cJSON_GetObjectItem(o, "iso8601");
-    if (page == TIME_PAGE && cJSON_IsString(iso)) {
-        clock_face(iso->valuestring);
-        row(6,
-            cJSON_GetStringValue(cJSON_GetObjectItem(o, "source"))
-                ? cJSON_GetStringValue(cJSON_GetObjectItem(o, "source"))
-                : "WAIT",
-            false);
-        row(7, "UTC", false);
-    } else {
-        int y = 1;
-        for (cJSON *v = o->child; v && y <= 7; v = v->next) {
-            if (cJSON_IsArray(v)) {
-                int n = cJSON_GetArraySize(v);
-                if (!n) {
-                    row(y++, "Waiting for data", false);
-                    continue;
-                }
-                int start = (esp_timer_get_time() / 3000000 % ((n + 6) / 7)) * 7;
-                for (cJSON *a = cJSON_GetArrayItem(v, start); a && y <= 7; a = a->next) {
-                    if (cJSON_IsString(a))
-                        row(y++, a->valuestring, false);
-                    else {
-                        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(a, "id"));
-                        snprintf(line, sizeof line, "%s %3.0f %3.0f %2.0f dB", id ? id : "?",
-                                 cJSON_GetNumberValue(cJSON_GetObjectItem(a, "elevation")),
-                                 cJSON_GetNumberValue(cJSON_GetObjectItem(a, "azimuth")),
-                                 cJSON_GetNumberValue(cJSON_GetObjectItem(a, "snr")));
-                        row(y++, line, false);
-                    }
-                }
-                continue;
-            }
-            if (cJSON_IsNumber(v))
-                snprintf(line, sizeof line, "%s %.9g", v->string, v->valuedouble);
-            else
-                snprintf(line, sizeof line, "%s %s", v->string,
-                         cJSON_IsString(v) ? v->valuestring
-                         : cJSON_IsNull(v) ? "--"
-                         : cJSON_IsTrue(v) ? "yes"
-                                           : "no");
-            row(y++, line, false);
-        }
-    }
+    screen_t view;
+    layout(&view, page, o, esp_timer_get_time() / 3000000);
+    char header[26];
+    const char *title = page == TIME_PAGE ? "UTC" : titles[page];
+    snprintf(header, sizeof header, "%s%*s", title, 25 - (int)strlen(title), view.right);
+    row(0, header, true);
+    if (view.time[0])
+        draw_clock(frame + 1, &view);
+    else
+        for (int i = 0; i < 7; i++)
+            row(i + 1, view.rows[i], false);
     cJSON_Delete(o);
 }
 static void sleep_screen(void)

@@ -140,13 +140,23 @@ the context menu. Click to move and hold to select. Jump to the related page,
 select a page by name, dim the screen or turn it off. A press wakes the screen.
 An idle menu closes after 20 seconds.
 
-Visit `/` for the UTC clock. The linked status pages refresh every two seconds
-using local JSON. Their paths follow the MicroPython project. Individual JSON
-fields differ. The auxiliary endpoints are `/gnss.json`, `/sys_perf.json` and
-`/crash.json` (last reset reason). `/sys_log` shows recent application events.
-The track holds up to 256 valid fixes in RAM, sampled at ten-second intervals.
-Download it at `/nav_track.csv` before restarting. Sun/Moon angles and UTC
-events require a live position and time.
+Visit `/` for the UTC clock. The linked pages use the same layouts as the
+OLED, including fixed digit positions, the centered date and sync status.
+Each page links to its JSON data. `/sys_stat.json` reports `uptime` as a
+duration such as `0d5h17m32s`. See `/sys_log` for recent events and
+`/gnss.json` for receiver diagnostics.
+
+Position pages show NOT AVAILABLE until the first fix. The last valid
+position stays in RAM when the fix is lost. Its age appears at top right.
+Only a fresh fix can affect HOME Wi-Fi decisions. NAV shows satellites
+in view separately from those used for the fix. NAV SKY works without a fix
+and shows ID, azimuth, elevation and signal-to-noise ratio. GSV entries
+expire after 15 seconds.
+
+NAV TRACK displays the six latest waypoints, newest first. The first valid
+dated fix starts a RAM track of up to 256 waypoints at 60-second intervals.
+Download `/nav_track.csv` before restarting. Sun/Moon angles and UTC events
+use the last known position and the clock.
 
 Use a trusted LAN. The raw read-only TCP stream accepts two clients. Slow
 readers are disconnected. It does not interpret GPSD commands or allow UART writes.
@@ -159,7 +169,7 @@ python tests/device.py 192.168.1.107
 ```
 
 LoRa uses the V4.3 SX1262 and FEM at 868 MHz, SF7, BW125, CR 4/5.
-`/lora` shows the latest printable message. `/lora_stat` shows counters.
+`/lora` shows the seven most recent printable messages. `/lora_stat` shows the radio profile, link statistics and counters.
 `/lora_send` requires enabling TX under FARID in menuconfig and a connected
 antenna. This allows anyone with LAN access to submit plaintext messages.
 It uses address and network ID framing, without encryption or automatic beacons.
@@ -239,3 +249,5 @@ tracking, delayed callbacks, NTP packet fields and Xleave invalidation.
 The hardware drivers still require a board test.
 
 Run `python tests/configure_test.py` in the activated ESP-IDF environment for offline CSV and NVS image tests.
+
+With ESP-IDF activated, `sh tests/run.sh` also tests clock spacing, navigation views, uptime and message display.

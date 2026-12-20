@@ -26,10 +26,11 @@ typedef struct {
     double lat, lon, alt;
 } point_t;
 #define TRACK_SIZE 256
+#define TRACK_INTERVAL 60
 static point_t track[TRACK_SIZE];
 static unsigned points;
 static satellite_t sky[80];
-static position_t nav;
+static position_t nav, last_fix;
 static SemaphoreHandle_t lock;
 static QueueHandle_t queue;
 static atomic_bool enabled;
@@ -64,9 +65,13 @@ static void parse(record_t *r)
         if (!*f[2] || !*f[4] || !isfinite(nav.lat) || !isfinite(nav.lon) || !isfinite(nav.alt) ||
             fabs(nav.lat) > 90 || fabs(nav.lon) > 180 || nav.quality < 1 || nav.quality > 5)
             nav.quality = 0;
-    } else if (n >= 9 && !strcmp(type, "RMC")) {
+        if (nav.quality)
+            last_fix = nav;
+    } else if (n >= 9 && !strcmp(type, "RMC") && !strcmp(f[2], "A")) {
         nav.speed = atof(f[7]) * 1.852;
         nav.course = atof(f[8]);
+        if (nav.quality && r->tick - nav.tick <= SECOND)
+            last_fix = nav;
     } else if (!strcmp(type, "GSV")) {
         for (int i = 4; i + 3 < n; i += 4) {
             if (!*f[i])
@@ -89,10 +94,11 @@ static void parse(record_t *r)
             slot->tick = r->tick;
         }
     }
+
     mapping_t m = snapshot();
     if (nav.quality && m.source >= FIX && m.tick == nav.tick) {
         int64_t sec = m.utc / SECOND;
-        if (!points || sec - track[(points - 1) % TRACK_SIZE].sec >= 10) {
+        if (!points || sec - track[(points - 1) % TRACK_SIZE].sec >= TRACK_INTERVAL) {
             track[points++ % TRACK_SIZE] = (point_t){sec, nav.lat, nav.lon, nav.alt};
         }
     }
@@ -170,31 +176,52 @@ void navigation(int page, cJSON *o, position_t *pos)
 {
     int64_t now = esp_timer_get_time();
     xSemaphoreTake(lock, portMAX_DELAY);
-    *pos = nav;
-    if (now - pos->tick > 3 * SECOND)
-        pos->quality = 0;
-    if (page == SKY) {
-        cJSON *rows = cJSON_AddArrayToObject(o, "satellites");
-        for (int i = 0; i < 80; i++) {
-            satellite_t s = sky[i];
-            if (!s.tick || now - s.tick > 15 * SECOND)
-                continue;
-            cJSON *row = cJSON_CreateObject();
-            cJSON_AddStringToObject(row, "id", s.id);
-            cJSON_AddNumberToObject(row, "elevation", s.el);
-            cJSON_AddNumberToObject(row, "azimuth", s.az);
-            cJSON_AddNumberToObject(row, "snr", s.snr);
-            cJSON_AddItemToArray(rows, row);
-        }
+    bool live = nav.quality && now - nav.tick <= 3 * SECOND;
+    *pos = last_fix;
+    int used = live ? nav.sats : 0, visible = 0;
+    cJSON *rows = page == SKY ? cJSON_AddArrayToObject(o, "satellites") : NULL;
+    for (int i = 0; i < 80; i++) {
+        satellite_t s = sky[i];
+        if (!s.tick || now - s.tick > 15 * SECOND)
+            continue;
+        visible++;
+        if (!rows)
+            continue;
+        cJSON *row = cJSON_CreateObject();
+        cJSON_AddStringToObject(row, "id", s.id);
+        cJSON_AddNumberToObject(row, "elevation", s.el);
+        cJSON_AddNumberToObject(row, "azimuth", s.az);
+        cJSON_AddNumberToObject(row, "snr", s.snr);
+        cJSON_AddItemToArray(rows, row);
     }
     if (page == TRACK) {
         cJSON_AddNumberToObject(o, "points", points < TRACK_SIZE ? points : TRACK_SIZE);
-        cJSON_AddNumberToObject(o, "interval_s", 10);
+        cJSON_AddNumberToObject(o, "interval_s", TRACK_INTERVAL);
         if (points)
             cJSON_AddNumberToObject(o, "last_utc", track[(points - 1) % TRACK_SIZE].sec);
+        cJSON *recent = cJSON_AddArrayToObject(o, "recent");
+        for (unsigned i = 0; i < 6 && i < points; i++) {
+            point_t pt = track[(points - 1 - i) % TRACK_SIZE];
+            cJSON *row = cJSON_CreateObject();
+            cJSON_AddNumberToObject(row, "utc", pt.sec);
+            cJSON_AddNumberToObject(row, "latitude", pt.lat);
+            cJSON_AddNumberToObject(row, "longitude", pt.lon);
+            cJSON_AddNumberToObject(row, "altitude_m", pt.alt);
+            cJSON_AddItemToArray(recent, row);
+        }
     }
     xSemaphoreGive(lock);
-    if (page == GNSS || page == PERF || page == NAV_STAT) {
+    if ((page >= NAV && page <= TRACK) || page == GNSS) {
+        if (pos->quality)
+            cJSON_AddNumberToObject(o, "position_age_s", (now - pos->tick) / SECOND);
+        cJSON_AddBoolToObject(o, "live", live);
+    }
+    if (page != SKY && page != TRACK) {
+        cJSON_AddNumberToObject(o, "fix", live ? pos->quality : 0);
+        cJSON_AddNumberToObject(o, "satellites", visible > used ? visible : used);
+        cJSON_AddNumberToObject(o, "used", used);
+    }
+    if (page == GNSS || page == NAV_STAT) {
         cJSON_AddNumberToObject(o, "gps_baud", snapshot().baud);
         cJSON_AddNumberToObject(o, "uart_bytes", uart_count());
         cJSON_AddNumberToObject(o, "valid_nmea", nmea_count());

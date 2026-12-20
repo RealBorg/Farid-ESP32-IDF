@@ -1,29 +1,8 @@
 #pragma once
 #include <stdbool.h>
 #include "esp_http_server.h"
-#include "cJSON.h"
+#include "screen.h"
 #include <stdint.h>
-enum page {
-    TIME_PAGE,
-    DETAIL,
-    SYSTEM,
-    BOARD,
-    LOG,
-    RADIO,
-    RADIO_STAT,
-    NAV,
-    ECEF,
-    ECI,
-    NAV_STAT,
-    SKY,
-    TRACK,
-    SUN,
-    MOON,
-    PAGES,
-    GNSS = PAGES,
-    PERF,
-    CRASH
-};
 extern const char *titles[PAGES];
 void pages_register(httpd_handle_t http);
 typedef struct {

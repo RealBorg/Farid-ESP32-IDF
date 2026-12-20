@@ -1,3 +1,4 @@
+#include "screen.h"
 #include "farid.h"
 #include "pages.h"
 #include "esp_timer.h"
@@ -15,10 +16,10 @@
 const char *titles[PAGES] = {"TIME",     "TIME STAT", "SYS STAT",  "SYS STAT 2", "SYS LOG",
                              "LORA",     "LORA STAT", "NAV",       "NAV ECEF",   "NAV ECI",
                              "NAV STAT", "NAV SKY",   "NAV TRACK", "ASTRO SUN",  "ASTRO MOON"};
-static const char *paths[] = {"time",     "time_stat", "sys_stat",  "sys_stat_2", "sys_log",
-                              "lora",     "lora_stat", "nav",       "nav_ecef",   "nav_eci",
-                              "nav_stat", "nav_sky",   "nav_track", "astro_sun",  "astro_moon",
-                              "gnss",     "sys_perf",  "crash"};
+static const char *paths[] = {"time",      "time_stat", "sys_stat",   "sys_stat_2",
+                              "sys_log",   "lora",      "lora_stat",  "nav",
+                              "nav_ecef",  "nav_eci",   "nav_stat",   "nav_sky",
+                              "nav_track", "astro_sun", "astro_moon", "gnss"};
 static atomic_uint station;
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 static char logbook[12][64];
@@ -95,7 +96,9 @@ cJSON *page_data(int page, daily_t cache[2])
         STR("wifi", wifi_enabled() ? "STA" : "off");
         if (meters >= 0)
             NUM("home_m", meters);
-        NUM("uptime_s", now / SECOND);
+        char uptime[24];
+        duration_text(uptime, sizeof uptime, now / SECOND, true);
+        STR("uptime", uptime);
         NUM("heap_free", esp_get_free_heap_size());
         NUM("internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         NUM("psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -125,21 +128,11 @@ cJSON *page_data(int page, daily_t cache[2])
     case RADIO_STAT:
         radio_data(o, page == RADIO_STAT);
         break;
-    case CRASH:
-        NUM("reset_reason", esp_reset_reason());
-        break;
-    case PERF:
-        NUM("min_heap", esp_get_minimum_free_heap_size());
-        NUM("uptime_s", now / SECOND);
-        navigation(page, o, &p);
-        break;
     default:
         navigation(page, o, &p);
         if (page == SKY || page == TRACK)
             break;
-        NUM("fix", p.quality);
-        if (page != SUN && page != MOON)
-            NUM("satellites", p.sats);
+
         if (page == NAV_STAT || page == GNSS)
             NUM("hdop", p.hdop);
         if (!p.quality)
@@ -156,7 +149,7 @@ cJSON *page_data(int page, daily_t cache[2])
     return o;
 }
 
-_Static_assert(sizeof paths / sizeof paths[0] == CRASH + 1, "route count");
+_Static_assert(sizeof paths / sizeof paths[0] == GNSS + 1, "route count");
 #ifdef CONFIG_FARID_LORA_TX
 static char token[33];
 static esp_err_t send_message(httpd_req_t *req)
@@ -184,6 +177,42 @@ static esp_err_t send_message(httpd_req_t *req)
     return httpd_resp_sendstr(req, ok ? "Queued" : "Unavailable, busy or invalid message");
 }
 #endif
+// Text responses are inserted with textContent, including untrusted radio messages.
+// The clock sends the same seven SSD1306 pixel rows used by the physical screen.
+static esp_err_t face(httpd_req_t *req, int page, daily_t cache[2])
+{
+    cJSON *obj = page_data(page, cache);
+    if (!obj)
+        return httpd_resp_send_500(req);
+    screen_t v;
+    layout(&v, page, obj, esp_timer_get_time() / 3000000);
+    cJSON_Delete(obj);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    char body[256];
+    if (v.time[0]) {
+        static uint8_t pixels[1024]; // Only the HTTP task uses this buffer.
+        memset(pixels, 0, sizeof pixels);
+        draw_clock(pixels, &v);
+        snprintf(body, sizeof body, "%s\n%s %s UTC\n", v.right, v.date, v.time);
+        httpd_resp_set_hdr(req, "X-Clock", "1");
+        if (httpd_resp_sendstr_chunk(req, body) != ESP_OK)
+            return ESP_FAIL;
+        const char hex[] = "0123456789abcdef";
+        for (int i = 128; i < 1024; i += 128) {
+            for (int j = 0; j < 128; j++) {
+                body[2 * j] = hex[pixels[i + j] >> 4];
+                body[2 * j + 1] = hex[pixels[i + j] & 15];
+            }
+            if (httpd_resp_send_chunk(req, body, sizeof body) != ESP_OK)
+                return ESP_FAIL;
+        }
+        return httpd_resp_send_chunk(req, NULL, 0);
+    }
+    int n = snprintf(body, sizeof body, "%s\n", v.right);
+    for (int i = 0; i < 7; i++)
+        n += snprintf(body + n, sizeof body - n, "%s\n", v.rows[i]);
+    return httpd_resp_send(req, body, n);
+}
 static esp_err_t get(httpd_req_t *req)
 {
     char path[40];
@@ -201,14 +230,16 @@ static esp_err_t get(httpd_req_t *req)
     bool form = !strcmp(path, "lora_send") && !json;
     int page = 0;
     if (path[0] && !form) {
-        for (; page <= CRASH; page++)
+        for (; page <= GNSS; page++)
             if (!strcmp(path, paths[page]))
                 break;
-        if (page > CRASH || (!json && page >= PAGES))
+        if (page > GNSS || (!json && page >= PAGES))
             return httpd_resp_send_404(req);
     }
+    static daily_t cache[2];
+    if (!json && !form && !strcmp(req->uri + 1 + len, "?screen"))
+        return face(req, page, cache);
     if (json) {
-        static daily_t cache[2];
         cJSON *obj = page_data(page, cache);
         char *data = obj ? cJSON_PrintUnformatted(obj) : NULL;
         cJSON_Delete(obj);
@@ -226,20 +257,29 @@ static esp_err_t get(httpd_req_t *req)
         if (httpd_resp_sendstr_chunk(req, s) != ESP_OK)                                            \
             return ESP_FAIL;                                                                       \
     } while (0)
-    CHUNK("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width, "
-          "initial-scale=1'><title>FARID</title>"
-          "<style>body{background:#0b1520;color:#e1edf5;font:16px/1.6 "
-          "monospace;max-width:62em;margin:4vh "
-          "auto;padding:1em}nav{display:flex;flex-wrap:wrap;gap:.45em "
-          "1em}a{color:#74d7ce}pre{white-space:pre-wrap;overflow-wrap:anywhere}input,button{"
-          "padding:.6em;margin:.4em}</style><nav>");
+    CHUNK(
+        "<!doctype html><meta charset=utf-8><meta name=viewport "
+        "content='width=device-width,initial-scale=1'>"
+        "<title>FARID</title><style>"
+        "body{margin:5vh auto;padding:0 "
+        "4vw;max-width:44rem;background:#0d1419;color:#dbfaf2;font:16px/1.5 monospace}"
+        "nav,footer{display:flex;flex-wrap:wrap;gap:.45em "
+        "1em;font-size:.88rem}a{color:#90c9c0;text-decoration:none}"
+        "a:hover,a[aria-current]{color:white;text-decoration:underline;text-underline-offset:.25em}"
+        "main{margin:1.6rem 0;background:#030909;border:1px solid "
+        "#43716d;font-size:min(3.35vw,1.58rem)}"
+        "header{display:flex;justify-content:space-between;font-weight:bold;background:#b9f4e3;"
+        "color:#0b211f;padding:.12em .65em}"
+        "pre{margin:0;padding:.6em 1em;line-height:1.68;min-height:11.76em;font-family:inherit}"
+        "canvas{width:100%;image-rendering:pixelated;vertical-align:top}input,button{padding:.6em;"
+        "margin:.4em}</style><nav>");
     char line[180];
     for (int i = 0; i < PAGES; i++) {
-        snprintf(line, sizeof line, "<a href='/%s'>%s</a>", paths[i], titles[i]);
+        snprintf(line, sizeof line, "<a href='/%s'%s>%s</a>", paths[i],
+                 !form && i == page ? " aria-current=page" : "", titles[i]);
         CHUNK(line);
     }
-    CHUNK("<a href=/lora_send>Send LoRa</a><a href=/gnss.json>GNSS</a><a "
-          "href=/sys_perf.json>Performance</a><a href=/crash.json>Reset</a></nav>");
+    CHUNK("<a href=/lora_send>Send LoRa</a></nav>");
     if (form) {
 #ifndef CONFIG_FARID_LORA_TX
         CHUNK("<p>Transmission disabled. Enable LoRa sends under FARID in menuconfig.</p>");
@@ -255,19 +295,30 @@ static esp_err_t get(httpd_req_t *req)
         CHUNK("','X-Address':a.value,'X-Network':n.value},body:m.value})).text()}</script>");
 #endif
     } else {
-        snprintf(line, sizeof line, "<h1>%s</h1><a id=data href='/%s.json'>JSON</a>", titles[page],
-                 paths[page]);
+        snprintf(line, sizeof line,
+                 "<main><header>%s<span id=badge></span></header>"
+                 "<pre id=rows>Loading...</pre><canvas hidden width=128 height=56></canvas></main>"
+                 "<footer><a href='/%s.json'>JSON</a>",
+                 page == TIME_PAGE ? "UTC" : titles[page], paths[page]);
         CHUNK(line);
+        CHUNK("<a href=/gnss.json>GNSS</a>");
         if (page == TRACK)
-            CHUNK(" <a href=/nav_track.csv>Download CSV</a>");
-        CHUNK(
-            "<pre id=view>Loading…</pre><script>async function refresh(){try{const r=await "
-            "fetch(document.getElementById('data').href);"
-            "const obj=await "
-            "r.json();view.textContent=Object.entries(obj).map(([k,v])=>k.padEnd(24)+' "
-            "'+(Array.isArray(v)?'\\n'+v.map(x=>typeof "
-            "x==='string'?x:JSON.stringify(x)).join('\\n'):v)).join('\\n')}"
-            "catch{view.textContent='Connection lost'}setTimeout(refresh,2000)}refresh()</script>");
+            CHUNK("<a href=/nav_track.csv>Download CSV</a>");
+        CHUNK("</footer><script>"
+              "const c=document.querySelector('canvas'),ctx=c.getContext('2d'),"
+              "rows=document.querySelector('pre'),badge=document.querySelector('#badge');"
+              "async function refresh(){let wait=1500;try{"
+              "const r=await fetch('?screen');if(!r.ok)throw Error();"
+              "const [status,...data]=(await r.text()).split('\\n');badge.textContent=status;"
+              "c.hidden=!r.headers.has('X-Clock');rows.hidden=!c.hidden;"
+              "if(c.hidden){rows.textContent=data.join('\\n')}else{"
+              "wait=1000;c.setAttribute('aria-label',data[0]);const bitmap=data[1];"
+              "ctx.clearRect(0,0,128,56);ctx.fillStyle='#dbfaf2';"
+              "for(let i=0;i<896;i++){const b=parseInt(bitmap.slice(2*i,2*i+2),16);"
+              "for(let j=0;j<8;j++)if(b&(1<<j))ctx.fillRect(i%128,8*(i>>7)+j,1,1)}}"
+              "}catch{badge.textContent='OFFLINE';c.hidden=true;rows.hidden=false;rows.textContent="
+              "'Connection lost'}"
+              "setTimeout(refresh,wait)}refresh()</script>");
     }
     return httpd_resp_send_chunk(req, NULL, 0);
 }

@@ -17,7 +17,9 @@ static spi_device_handle_t spi;
 static atomic_bool online;
 static atomic_uint sent, received, errors;
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
-static char last[256];
+#define HISTORY 7
+static char messages[HISTORY][256];
+static unsigned count;
 static int rssi, snr;
 
 static bool transfer(const uint8_t *cmd, int size, uint8_t *out, int count)
@@ -126,7 +128,8 @@ static bool poll_radio(bool *busy)
         if (data[i] >= 32 && data[i] < 127)
             text[j++] = data[i];
     portENTER_CRITICAL(&guard);
-    memcpy(last, text, sizeof last);
+    if (j)
+        memcpy(messages[count++ % HISTORY], text, sizeof text);
     rssi = stats[0];
     snr = (int8_t)stats[1];
     portEXIT_CRITICAL(&guard);
@@ -201,22 +204,30 @@ bool radio_send(const char *text, unsigned addr, unsigned net)
 }
 void radio_data(cJSON *o, bool stats)
 {
-    char msg[256];
-    int db, noise;
+    if (!stats) {
+        cJSON *list = cJSON_AddArrayToObject(o, "messages");
+        portENTER_CRITICAL(&guard);
+        unsigned end = count;
+        portEXIT_CRITICAL(&guard);
+        for (unsigned i = 0; i < HISTORY && i < end; i++) {
+            char msg[256];
+            portENTER_CRITICAL(&guard);
+            memcpy(msg, messages[(end - 1 - i) % HISTORY], sizeof msg);
+            portEXIT_CRITICAL(&guard);
+            cJSON_AddItemToArray(list, cJSON_CreateString(msg));
+        }
+        return;
+    }
     portENTER_CRITICAL(&guard);
-    memcpy(msg, last, sizeof msg);
-    db = rssi;
-    noise = snr;
+    int db = rssi, noise = snr;
     portEXIT_CRITICAL(&guard);
     cJSON_AddBoolToObject(o, "online", online);
     cJSON_AddBoolToObject(o, "tx_enabled", TX_ENABLED);
-    if (stats) {
-        cJSON_AddStringToObject(o, "profile", "868 MHz SF7 BW125 4/5");
-        cJSON_AddNumberToObject(o, "rx", received);
-        cJSON_AddNumberToObject(o, "tx", sent);
-        cJSON_AddNumberToObject(o, "errors", errors);
-    } else if (received) {
-        cJSON_AddStringToObject(o, "last", msg);
+    cJSON_AddStringToObject(o, "profile", "868 MHz SF7 BW125 4/5");
+    cJSON_AddNumberToObject(o, "rx", received);
+    cJSON_AddNumberToObject(o, "tx", sent);
+    cJSON_AddNumberToObject(o, "errors", errors);
+    if (received) {
         cJSON_AddNumberToObject(o, "rssi", -db / 2.);
         cJSON_AddNumberToObject(o, "snr", noise / 4.);
     }
