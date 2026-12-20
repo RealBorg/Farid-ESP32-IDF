@@ -1,3 +1,4 @@
+#include "pages.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
@@ -10,7 +11,10 @@ void app_main(void)
 {
     ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
     load_settings();
+    stream_init();
     receiver_start();
+    display_start();
+    radio_start();
     if (settings.ssid[0] && ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_init()) == ESP_OK)
         network_start();
     else

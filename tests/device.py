@@ -1,0 +1,37 @@
+"""Read-only smoke test for an already provisioned FARID board."""
+import argparse
+import functools
+import json
+import operator
+import socket
+import urllib.request
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("host")
+host = parser.parse_args().host
+
+
+def fetch(path):
+    with urllib.request.urlopen(f"http://{host}/{path}", timeout=5) as response:
+        return response.read()
+
+
+pages = ("time time_stat sys_stat sys_stat_2 sys_log lora lora_stat nav nav_ecef "
+         "nav_eci nav_stat nav_sky nav_track astro_sun astro_moon").split()
+for page in ["", *pages, "lora_send"]:
+    assert b"<nav>" in fetch(page), page
+for page in pages + ["gnss", "sys_perf", "crash"]:
+    data = json.loads(fetch(page + ".json"))
+    assert isinstance(data, dict), page
+    if page == "time_stat":
+        print({k: data[k] for k in ("source", "gps_baud", "uart_bytes", "valid_nmea")})
+assert fetch("nav_track.csv").startswith(b"unix,")
+print("HTTP pages passed")
+with socket.create_connection((host, 2947), timeout=10) as sock:
+    with sock.makefile("rb") as stream:
+        for _ in range(10):
+            line = stream.readline(251)
+            assert line.startswith(b"$") and line.endswith(b"\n"), line
+            payload, check = line[1:].strip().split(b"*")
+            assert functools.reduce(operator.xor, payload) == int(check, 16), line
+print("NMEA stream passed")

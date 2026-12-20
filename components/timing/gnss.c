@@ -82,7 +82,7 @@ static int hexval(char c)
         return c - 'a' + 10;
     return -1;
 }
-bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
+size_t valid_nmea(const char *line, size_t len)
 {
     if (len < 12 || len > 250 || line[0] != '$' || line[6] != ',')
         return false;
@@ -98,6 +98,13 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
         sum ^= line[i];
     }
     if (hexval(line[n - 2]) != (int)(sum >> 4) || hexval(line[n - 1]) != (int)(sum & 15))
+        return false;
+    return n;
+}
+bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
+{
+    size_t n = valid_nmea(line, len);
+    if (!n)
         return false;
     char buf[251], *fields[32];
     int count = 1;

@@ -1,10 +1,9 @@
 # FARID for ESP-IDF
 
 Experimental native C time server for the **Heltec WiFi LoRa 32 V4.3** with
-the L76K attached. This first milestone isolates GNSS timing and NTP for
-comparison with [FARID MicroPython](https://github.com/RealBorg/Farid-ESP32/tree/testing).
-It uses ESP-IDF directly. The OLED, buttons, LoRa, tracking, astronomy, sleep,
-NMEA bridge and other web pages remain in the MicroPython project.
+the L76K attached. This ESP-IDF port of
+[FARID MicroPython](https://github.com/RealBorg/Farid-ESP32/tree/testing)
+combines GNSS timing, interleaved NTP, a local display, navigation, LoRa and LAN services.
 
 ## Build and run
 
@@ -24,7 +23,7 @@ Run `idf.py set-target esp32s3` once when migrating from the previous layout.
 It resets local build settings. Keep any old sdkconfig backups private because
 they may contain credentials. The new build uses `partitions.csv`. The app
 and system NVS retain their offsets. Two 24 KiB NVS partitions follow the app.
-The FARID menu now controls only the initial uncertainty and unprovisioned PPS default.
+The FARID menu controls initial uncertainty, unprovisioned PPS capture and optional LoRa TX.
 
 **Back up the board first.** Flashing replaces the existing bootloader,
 partition table and application. Copy any MicroPython files, settings and
@@ -42,7 +41,7 @@ idf.py -p /dev/ttyACM0 monitor
 
 Substitute your actual serial device. Exit the monitor with Ctrl+].
 The console reports PSRAM size, capture alignment, GNSS status every
-10 seconds and the station IP address. No display output is expected.
+10 seconds and the station IP address.
 
 ## Device configuration
 
@@ -58,7 +57,7 @@ Credentials are plaintext both in the CSV and on flash. Keep the template empty.
   the remaining IPv4 fields. For static configuration fill in `ip`, `netmask`,
   `gateway` and optionally `dns`. For example change the IP row to
   `ip,data,string,192.168.1.106`. Avoid conflicts with the DHCP pool.
-- Match `gps_baud` to the receiver. Set `pps` to 1 for GPIO41 capture or 0
+- Set `gps_baud` to the first speed to probe (default 115200). Set `pps` to 1 for GPIO41 capture or 0
   for NMEA only. Signed `calibration_us` adds to the NMEA UTC estimate in
   addition to wire time and learned delay. It never shifts PPS observations.
 
@@ -80,9 +79,55 @@ updates with the same layout. A full flash erase destroys both settings and stat
 | Rising PPS | 41 |
 | Reset, active low | 42 |
 
-The receiver must already output GNGGA and a matching RMC or ZDA at
-the configured baud rate (default 9600), 8N1. This build sends no configuration commands.
-Avoid using these pin assignments on other boards.
+Startup drives the supply enable low, wake high and reset high without
+issuing a power cycle or a reset command. It probes for checksum-valid NMEA
+at the configured baud for 3.5 seconds, then tries 9600 and 115200, skipping
+duplicates. When 9600 works, it sends `$PCAS01,5` and verifies NMEA at
+115200. After two failed switches it can keep receiving at 9600. The active
+rate controls both timestamp corrections and calibration restoration.
+The receiver gets these checksummed commands at the detected rate.
+
+```text
+$PCAS02,1000*2E
+$PCAS03,1,1,1,1,1,1,1,1,0,0,,,0,0*02
+$PCAS04,7*1E
+```
+
+The clock needs GNGGA plus a matching dated RMC or ZDA. The firmware does
+not save receiver settings to flash. GPIO assignments are specific to V4.3.
+
+## Display and services
+
+The SSD1306 uses GPIO36 for Vext, GPIO21 for display reset, and GPIO17/18
+for SDA/SCL. Click USER (GPIO0) to advance. Hold for more than 500 ms to open
+the context menu. Click to move and hold to select. Jump to the related page,
+select a page by name, dim the screen or turn it off. A press wakes the screen.
+An idle menu closes after 20 seconds.
+
+Visit `/` for the UTC clock. The linked status pages refresh every two seconds
+using local JSON. Their paths follow the MicroPython project. Individual JSON
+fields differ. The auxiliary endpoints are `/gnss.json`, `/sys_perf.json` and
+`/crash.json` (last reset reason). `/sys_log` shows recent application events.
+The track holds up to 256 valid fixes in RAM, sampled at ten-second intervals.
+Download it at `/nav_track.csv` before restarting. Sun/Moon angles and UTC
+events require a live position and time.
+
+Use a trusted LAN. The raw read-only TCP stream accepts two clients. Slow
+readers are disconnected. It does not interpret GPSD commands or allow UART writes.
+HTTP and TCP expose location without authentication.
+
+```sh
+nc 192.168.1.107 2947
+# Read-only HTTP and TCP smoke test
+python tests/device.py 192.168.1.107
+```
+
+LoRa uses the V4.3 SX1262 and FEM at 868 MHz, SF7, BW125, CR 4/5.
+`/lora` shows the latest printable message. `/lora_stat` shows counters.
+`/lora_send` requires enabling TX under FARID in menuconfig and a connected
+antenna. This allows anyone with LAN access to submit plaintext messages.
+It uses address and network ID framing, without encryption or automatic beacons.
+Check local radio rules and manage airtime before enabling transmission.
 
 ## Check the time service
 
@@ -127,8 +172,7 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
 
 - The receiver task owns all estimator state. Readers take a short protected
   copy. No socket calls or floating-point work occur in the capture ISR.
-- MCPWM latches GPIO41 rising edges. A software capture before GNSS reset
-  release relates the free-running counter to esp_timer. The task resolves
+- MCPWM latches GPIO41 rising edges. A software capture during startup relates the free-running counter to esp_timer. The task resolves
   rollover against monotonic time. Keep dynamic clock scaling and light sleep
   disabled. If software alignment times out or spans over 100 µs, the board
   continues with NMEA. Check the logged window against a physical reference.

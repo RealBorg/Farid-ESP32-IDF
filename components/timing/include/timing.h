@@ -9,7 +9,7 @@ typedef enum { WAITING, COARSE, SIGNAL, FIX, PPS } source_t;
 typedef struct {
     int64_t utc, tick, raw, step, step_tick;
     int32_t ppb, uncertainty, wire, latency;
-    uint32_t revision, pairs, nmea_sigma, pps_sigma, phase_sigma, rate_sigma_ppb;
+    uint32_t baud, revision, pairs, nmea_sigma, pps_sigma, phase_sigma, rate_sigma_ppb;
     source_t source;
     bool calibrated;
 } mapping_t;
@@ -39,6 +39,7 @@ bool fresh(mapping_t m, int64_t tick);
 void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t source);
 void calibrate(receiver_t *r, int us, int64_t tick);
 void pulse(receiver_t *r, int64_t tick);
+size_t valid_nmea(const char *line, size_t len);
 bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick);
 #define CLIENTS 16
 typedef struct {
@@ -47,7 +48,7 @@ typedef struct {
 } client_t;
 typedef struct {
     client_t clients[CLIENTS];
-    uint32_t revision;
+    uint32_t baud, revision;
 } history_t;
 typedef struct {
     int64_t rx, tx;

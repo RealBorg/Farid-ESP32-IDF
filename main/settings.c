@@ -7,7 +7,7 @@
 #else
 #define DEFAULT_PPS 0
 #endif
-settings_t settings = {.baud = 9600, .pps = DEFAULT_PPS};
+settings_t settings = {.baud = 115200, .pps = DEFAULT_PPS};
 
 static bool read_config(nvs_handle_t h, settings_t *s)
 {
@@ -81,8 +81,8 @@ void restore_clock(receiver_t *r)
     checkpoint_t c;
     size_t size = sizeof c;
     err = nvs_get_blob(state, "clock_v1", &c, &size);
-    if (err || size != sizeof c || c.baud != settings.baud || c.delay < -250500 ||
-        c.delay > 250500 || c.ppb < -500000 || c.ppb > 500000)
+    if (err || size != sizeof c || c.baud != r->baud || c.delay < -250500 || c.delay > 250500 ||
+        c.ppb < -500000 || c.ppb > 500000)
         return;
     saved = c;
     r->delay.value = c.delay;
@@ -95,7 +95,7 @@ void save_clock(mapping_t m)
     if (!ready || m.source != PPS || !m.calibrated || m.rate_sigma_ppb > 10000 ||
         (saved.baud && saved.delay == m.latency && saved.ppb == m.ppb))
         return;
-    checkpoint_t c = {settings.baud, saved.checkpoints + 1, m.latency, m.ppb};
+    checkpoint_t c = {m.baud, saved.checkpoints + 1, m.latency, m.ppb};
     esp_err_t err = nvs_set_blob(state, "clock_v1", &c, sizeof c);
     if (!err)
         err = nvs_commit(state);

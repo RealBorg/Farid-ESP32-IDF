@@ -6,4 +6,7 @@ menu "FARID"
     config FARID_PPS
         bool "Default GPIO41 PPS capture before provisioning"
         default y
+    config FARID_LORA_TX
+        bool "Allow plaintext LoRa sends from the local HTTP form (868 MHz)"
+        default n
 endmenu

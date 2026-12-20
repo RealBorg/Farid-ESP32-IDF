@@ -1,4 +1,5 @@
 #include "farid.h"
+#include "pages.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -63,12 +64,13 @@ static esp_err_t status(httpd_req_t *req)
         ",\"raw_offset_us\":%" PRId64 ",\"last_step_us\":%" PRId64 ","
         "\"last_step_tick_us\":%" PRId64 ",\"sample_tick_us\":%" PRId64 ","
         "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
-        "\"phase_sigma_us\":%" PRIu32 ",\"frequency_sigma_ppb\":%" PRIu32 "}",
+        "\"uart_bytes\":%" PRIu32 ",\"valid_nmea\":%" PRIu32 ",\"phase_sigma_us\":%" PRIu32
+        ",\"frequency_sigma_ppb\":%" PRIu32 "}",
         m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : names[m.source],
         fresh(m, now) ? "true" : "false", epoch, m.source ? now - m.tick : INT64_C(-1), m.ppb,
-        m.uncertainty, m.pairs, settings.baud, m.wire, m.calibrated ? "true" : "false", m.latency,
-        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, m.phase_sigma,
-        m.rate_sigma_ppb);
+        m.uncertainty, m.pairs, m.baud, m.wire, m.calibrated ? "true" : "false", m.latency,
+        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, uart_count(),
+        nmea_count(), m.phase_sigma, m.rate_sigma_ppb);
     if (n < 0 || (size_t)n >= sizeof body)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
@@ -79,8 +81,10 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == IP_EVENT) {
         ip_event_got_ip_t *ip = data;
+        station_ip(ip->ip_info.ip.addr);
         ESP_LOGI("wifi", "http://" IPSTR "/time_stat.json", IP2STR(&ip->ip_info.ip));
     } else if (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED) {
+        station_ip(0);
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
     }
 }
@@ -113,8 +117,13 @@ void network_start(void)
                         : ESP_ERR_NO_MEM);
     httpd_handle_t http;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 6144;
+    config.stack_size = 12288;
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
+    config.uri_match_fn = httpd_uri_match_wildcard;
     ESP_ERROR_CHECK(httpd_start(&http, &config));
     httpd_uri_t uri = {.uri = "/time_stat.json", .method = HTTP_GET, .handler = status};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
+    pages_register(http);
+    stream_start();
 }

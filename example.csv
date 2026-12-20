@@ -6,6 +6,6 @@ ip,data,string,
 netmask,data,string,255.255.255.0
 gateway,data,string,192.168.1.1
 dns,data,string,192.168.1.1
-gps_baud,data,u32,9600
+gps_baud,data,u32,115200
 pps,data,u8,1
 calibration_us,data,i32,0

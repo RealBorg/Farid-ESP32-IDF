@@ -1,3 +1,4 @@
+#include "controls.h"
 #include "farid.h"
 #include "driver/gpio.h"
 #include "driver/mcpwm_cap.h"
@@ -8,6 +9,9 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <inttypes.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
 
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 static mapping_t published;
@@ -52,7 +56,7 @@ static void start_pps(void)
     ESP_ERROR_CHECK(mcpwm_capture_timer_enable(timer));
     ESP_ERROR_CHECK(mcpwm_capture_timer_start(timer));
     ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
-    // Calibrate the counter epoch before releasing GNSS reset. Both clocks
+    // Align capture time without disturbing the live receiver. Both clocks
     // run from the board crystal. Keep power management/light sleep disabled.
     int64_t before = esp_timer_get_time();
     ESP_ERROR_CHECK(mcpwm_capture_channel_trigger_soft_catch(channel));
@@ -80,12 +84,70 @@ static void drain_pps(void)
     }
 }
 
+static atomic_uint rx_bytes, good;
+uint32_t uart_count(void)
+{
+    return atomic_load(&rx_bytes);
+}
+uint32_t nmea_count(void)
+{
+    return atomic_load(&good);
+}
+
+static bool command(const char *body)
+{
+    char line[80];
+    int n = pcas(line, sizeof line, body);
+    if (n <= 0 || n >= sizeof line || uart_write_bytes(UART_NUM_1, line, n) != n ||
+        uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(250)) != ESP_OK) {
+        note("PCAS write failed");
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    return true;
+}
+static void tune(unsigned baud)
+{
+    ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, baud));
+    uart_flush_input(UART_NUM_1);
+    receiver.baud = baud;
+    receiver.map.baud = baud;
+    portENTER_CRITICAL(&guard);
+    published = receiver.map;
+    portEXIT_CRITICAL(&guard);
+    note("Listening at %u", baud);
+}
+
+// Probe only during acquisition. Never issue a baud command blindly.
+static bool acquire(void)
+{
+    static unsigned attempts;
+    if (receiver.baud == 9600 && attempts < 2) {
+        attempts++;
+        if (command("PCAS01,5")) {
+            tune(115200);
+            return false;
+        }
+    }
+    const char *setup[] = {"PCAS02,1000", "PCAS03,1,1,1,1,1,1,1,1,0,0,,,0,0", "PCAS04,7"};
+    for (int i = 0; i < 3; i++)
+        if (!command(setup[i]))
+            return false;
+    restore_clock(&receiver);
+    uart_flush_input(UART_NUM_1);
+    note("NMEA verified %d", receiver.baud);
+    return true;
+}
+
 static void uart_task(void *arg)
 {
     uint8_t bytes[512];
     char line[250];
     size_t used = 0;
     int64_t logged = 0;
+    bool ready = false;
+    tune(settings.baud);
+    int64_t deadline = esp_timer_get_time() + 3500000;
     for (;;) {
         int n = uart_read_bytes(UART_NUM_1, bytes, 1, pdMS_TO_TICKS(20));
         if (n > 0) {
@@ -94,6 +156,14 @@ static void uart_task(void *arg)
                 n += more;
         }
         int64_t now = esp_timer_get_time();
+        if (n > 0)
+            atomic_fetch_add(&rx_bytes, n);
+        if (!ready && now >= deadline) {
+            tune(next_baud(settings.baud, receiver.baud));
+            deadline = now + 3500000;
+            used = 0;
+            continue;
+        }
         if (aligned)
             drain_pps();
         for (int i = 0; i < n; i++) {
@@ -104,12 +174,24 @@ static void uart_task(void *arg)
             line[used++] = bytes[i];
             if (bytes[i] != '\n')
                 continue;
-            int64_t tick = now - (n - i - 1) * 10000000LL / settings.baud;
+            int64_t tick = now - (n - i - 1) * 10000000LL / receiver.baud;
+            if (!valid_nmea(line, used) || (line[1] != 'G' && line[1] != 'B')) {
+                used = 0;
+                continue;
+            }
+            atomic_fetch_add(&good, 1);
+            if (!ready) {
+                ready = acquire();
+                deadline = esp_timer_get_time() + 3500000;
+                used = 0;
+                break;
+            }
             if (sentence(&receiver, line, used, tick)) {
                 portENTER_CRITICAL(&guard);
                 published = receiver.map;
                 portEXIT_CRITICAL(&guard);
             }
+            incoming(line, used, tick);
             used = 0;
         }
         if (now - logged >= 10 * SECOND) {
@@ -125,13 +207,13 @@ void receiver_start(void)
 {
     receiver.baud = settings.baud;
     receiver.calibration = settings.calibration;
-    restore_clock(&receiver);
+    // Preload output latches before enabling drivers to avoid a reset pulse.
+    ESP_ERROR_CHECK(gpio_set_level(42, 1));
+    ESP_ERROR_CHECK(gpio_set_level(34, 0));
+    ESP_ERROR_CHECK(gpio_set_level(40, 1));
     gpio_config_t pins = {.pin_bit_mask = (1ULL << 34) | (1ULL << 40) | (1ULL << 42),
                           .mode = GPIO_MODE_OUTPUT};
     ESP_ERROR_CHECK(gpio_config(&pins));
-    ESP_ERROR_CHECK(gpio_set_level(42, 0));
-    ESP_ERROR_CHECK(gpio_set_level(34, 0));
-    ESP_ERROR_CHECK(gpio_set_level(40, 1));
     uart_config_t cfg = {.baud_rate = settings.baud,
                          .data_bits = UART_DATA_8_BITS,
                          .parity = UART_PARITY_DISABLE,
@@ -143,8 +225,7 @@ void receiver_start(void)
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_1, 1));
     if (settings.pps)
         start_pps();
-    vTaskDelay(pdMS_TO_TICKS(150));
-    ESP_ERROR_CHECK(gpio_set_level(42, 1));
+
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 6144, NULL, 18, NULL, 1) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);
