@@ -1,3 +1,5 @@
+#include "tx_power.h"
+#include <math.h>
 // Fixed 868 MHz profile from Farid radio.py (Heltec V4.3 SX1262 + FEM).
 #include "farid.h"
 #include "pages.h"
@@ -11,10 +13,12 @@
 
 typedef struct {
     uint8_t size, bytes[255];
+    int dbm;
 } packet_t;
 static QueueHandle_t outbox;
 static spi_device_handle_t spi;
-static atomic_bool online;
+static atomic_bool online, transmitting;
+static atomic_int power_dbm = DEFAULT_DBM;
 static atomic_uint sent, received, errors;
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 #define HISTORY 7
@@ -85,9 +89,10 @@ static bool transmit_packet(packet_t *p)
     if (!transfer((uint8_t[]){0x1d, 8, 0xd8, 0}, 4, &value, 1))
         return false;
     CMD(0x0d, 8, 0xd8, value | 0x1e);
-    CMD(0x95, 2, 2, 0, 1);
+    int drive = radio_drive(p->dbm);
+    CMD(0x95, drive <= 14 ? 2 : 4, drive <= 14 ? 2 : 7, 0, 1);
     CMD(0x0d, 8, 0xe7, 0x38);
-    CMD(0x8e, 1, 4);
+    CMD(0x8e, (uint8_t)drive, 4);
     CMD(0x8c, 0, 8, 0, p->size, 1, 0);
     uint8_t bytes[257] = {0x0e, 0};
     memcpy(bytes + 2, p->bytes, p->size);
@@ -147,12 +152,14 @@ static void task(void *arg)
         if (gpio_get_level(14) || (busy && esp_timer_get_time() > deadline)) {
             if (!poll_radio(&busy))
                 break;
+            transmitting = busy;
         }
         packet_t packet;
         if (!busy && xQueueReceive(outbox, &packet, 0)) {
             if (!transmit_packet(&packet))
                 break;
-            busy = true;
+            power_dbm = packet.dbm;
+            transmitting = busy = true;
             deadline = esp_timer_get_time() + 2100000;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -189,15 +196,15 @@ void radio_start(void)
 #else
 #define TX_ENABLED false
 #endif
-bool radio_send(const char *text, unsigned addr, unsigned net)
+bool radio_send(const char *text, unsigned addr, unsigned net, int dbm)
 {
     size_t n = strlen(text);
-    if (!TX_ENABLED || !online || !n || n > 249)
+    if (!TX_ENABLED || !online || radio_drive(dbm) < -9 || !n || n > 249)
         return false;
     for (size_t i = 0; i < n; i++)
         if (text[i] < 32 || text[i] > 126)
             return false;
-    packet_t p = {.size = n + 6, .bytes = {addr >> 8, addr, net, 0x11}};
+    packet_t p = {.dbm = dbm, .size = n + 6, .bytes = {addr >> 8, addr, net, 0x11}};
     memcpy(p.bytes + 4, text, n);
     memcpy(p.bytes + 4 + n, "\r\n", 2);
     return xQueueSend(outbox, &p, 0) == pdTRUE;
@@ -223,7 +230,13 @@ void radio_data(cJSON *o, bool stats)
     portEXIT_CRITICAL(&guard);
     cJSON_AddBoolToObject(o, "online", online);
     cJSON_AddBoolToObject(o, "tx_enabled", TX_ENABLED);
-    cJSON_AddStringToObject(o, "profile", "868 MHz SF7 BW125 4/5");
+    bool ready = online, busy = transmitting;
+    cJSON_AddStringToObject(o, "rx_state", !ready ? "Off" : busy ? "Busy" : "Ready");
+    cJSON_AddStringToObject(o, "tx_state", !ready || !TX_ENABLED ? "Off" : busy ? "Busy" : "Ready");
+    int power = power_dbm;
+    cJSON_AddNumberToObject(o, "tx_dbm", power);
+    cJSON_AddNumberToObject(o, "tx_mw", pow(10, power / 10.));
+    cJSON_AddStringToObject(o, "profile", "868MHz SF7 BW125 4/5");
     cJSON_AddNumberToObject(o, "rx", received);
     cJSON_AddNumberToObject(o, "tx", sent);
     cJSON_AddNumberToObject(o, "errors", errors);

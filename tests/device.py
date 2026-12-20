@@ -17,14 +17,14 @@ def fetch(path):
         return response.read()
 
 
-pages = ("time time_stat sys_stat sys_stat_2 sys_log lora lora_stat nav nav_ecef "
+pages = ("time time_stat sys_stat sys_log lora lora_stat nav nav_ecef "
          "nav_eci nav_stat nav_sky nav_track astro_sun astro_moon").split()
 for page in ["", *pages, "lora_send"]:
     assert b"<nav>" in fetch(page), page
 for page in pages:
     screen = fetch(page + "?screen")
     assert screen.count(b"\n") in (2, 8), page
-for page in ["sys_perf", "crash"]:
+for page in ["sys_stat_2", "sys_perf", "crash"]:
     try:
         fetch(page + ".json")
     except urllib.error.HTTPError as error:
@@ -36,6 +36,9 @@ for page in pages + ["gnss"]:
     assert isinstance(data, dict), page
     if page == "sys_stat":
         assert data["uptime"].endswith("s")
+        assert len(data["version"]) == 20 and data["version"].endswith("Z")
+    if page == "sys_log":
+        assert len(data["events"]) <= 7
     if page == "nav_track":
         assert data["interval_s"] == 60 and len(data["recent"]) <= 6
     if page == "lora":

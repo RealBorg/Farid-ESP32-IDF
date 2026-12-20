@@ -11,6 +11,6 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain tests/controls.c -lm -o "
 if [ -n "${IDF_PATH:-}" ]; then
     json="$IDF_PATH/components/json/cJSON"
     cc -std=c11 -O2 -Wall -Wextra -Werror -Imain -I"$json" \
-      tests/screen.c main/screen.c "$json/cJSON.c" -lm -o "$tmp/screen"
+      -D_POSIX_C_SOURCE=200809L tests/screen.c main/screen.c main/astro.c "$json/cJSON.c" -lm -o "$tmp/screen"
     "$tmp/screen"
 fi

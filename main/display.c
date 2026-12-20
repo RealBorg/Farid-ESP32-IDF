@@ -20,9 +20,8 @@ static const char *actions[] = {"Back", "Related page", "Select page", "Brightne
 #define ACTIONS 5
 static int related(void)
 {
-    static const int links[] = {DETAIL,     TIME_PAGE, BOARD,    SYSTEM, SYSTEM,
-                                RADIO_STAT, RADIO,     NAV_STAT, ECI,    ECEF,
-                                SKY,        NAV,       NAV,      MOON,   SUN};
+    static const int links[PAGES] = {DETAIL, TIME_PAGE, LOG, SYSTEM, RADIO_STAT, RADIO, NAV_STAT,
+                                     ECI,    ECEF,      SKY, NAV,    NAV,        MOON,  SUN};
     return links[page];
 }
 static bool send_bytes(const uint8_t *b, int n)
@@ -45,6 +44,11 @@ static void row(int y, const char *s, bool inverse)
     uint8_t *p = frame + 1 + y * 128;
     for (int x = 1; *s && x <= 124; x += 5, s++) {
         unsigned ch = (unsigned char)*s;
+        if (ch == 0xc2 && (unsigned char)s[1] == 0xb0) {
+            s++;
+            memcpy(p + x, (uint8_t[]){2, 5, 2, 0}, 4);
+            continue;
+        }
         memcpy(p + x, tiny[ch >= 32 && ch < 127 ? ch - 32 : 31], 4);
     }
     if (inverse)
@@ -76,7 +80,10 @@ static void render(void)
     row(0, header, true);
     if (view.time[0])
         draw_clock(frame + 1, &view);
-    else
+    else if (page == NAV && view.rows[0][0]) {
+        draw_position(frame + 1, &view);
+        row(6, view.rows[6], false);
+    } else
         for (int i = 0; i < 7; i++)
             row(i + 1, view.rows[i], false);
     cJSON_Delete(o);

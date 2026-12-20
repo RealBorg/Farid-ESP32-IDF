@@ -31,6 +31,8 @@ static point_t track[TRACK_SIZE];
 static unsigned points;
 static satellite_t sky[80];
 static position_t nav, last_fix;
+static double vdop;
+static int64_t dop_tick;
 static SemaphoreHandle_t lock;
 static QueueHandle_t queue;
 static atomic_bool enabled;
@@ -72,6 +74,13 @@ static void parse(record_t *r)
         nav.course = atof(f[8]);
         if (nav.quality && r->tick - nav.tick <= SECOND)
             last_fix = nav;
+    } else if (!strcmp(type, "GSA") && n >= 18 && !strcmp(f[2], "3")) {
+        char *end;
+        double value = strtod(f[17], &end);
+        if (!*end && value > 0 && isfinite(value)) {
+            vdop = value;
+            dop_tick = r->tick;
+        }
     } else if (!strcmp(type, "GSV")) {
         for (int i = 4; i + 3 < n; i += 4) {
             if (!*f[i])
@@ -178,13 +187,15 @@ void navigation(int page, cJSON *o, position_t *pos)
     xSemaphoreTake(lock, portMAX_DELAY);
     bool live = nav.quality && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
-    int used = live ? nav.sats : 0, visible = 0;
+    int used = live ? nav.sats : 0, visible = 0, signals = 0;
+    double vertical = live && dop_tick && now - dop_tick <= 3 * SECOND ? vdop : NAN;
     cJSON *rows = page == SKY ? cJSON_AddArrayToObject(o, "satellites") : NULL;
     for (int i = 0; i < 80; i++) {
         satellite_t s = sky[i];
         if (!s.tick || now - s.tick > 15 * SECOND)
             continue;
         visible++;
+        signals += s.snr > 0;
         if (!rows)
             continue;
         cJSON *row = cJSON_CreateObject();
@@ -220,6 +231,17 @@ void navigation(int page, cJSON *o, position_t *pos)
         cJSON_AddNumberToObject(o, "fix", live ? pos->quality : 0);
         cJSON_AddNumberToObject(o, "satellites", visible > used ? visible : used);
         cJSON_AddNumberToObject(o, "used", used);
+        cJSON_AddNumberToObject(o, "signals", signals);
+        if (page == NAV_STAT || page == GNSS) {
+            if (live && pos->hdop > 0 && isfinite(pos->hdop))
+                cJSON_AddNumberToObject(o, "hdop", pos->hdop);
+            else
+                cJSON_AddNullToObject(o, "hdop");
+            if (isfinite(vertical))
+                cJSON_AddNumberToObject(o, "vdop", vertical);
+            else
+                cJSON_AddNullToObject(o, "vdop");
+        }
     }
     if (page == GNSS || page == NAV_STAT) {
         cJSON_AddNumberToObject(o, "gps_baud", snapshot().baud);

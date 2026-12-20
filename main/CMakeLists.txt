@@ -1,3 +1,12 @@
 idf_component_register(SRCS "main.c" "power.c" "settings.c" "receiver.c" "network.c" "pages.c" "screen.c" "astro.c" "display.c" "stream.c" "radio.c"
     PRIV_REQUIRES esp_adc esp_pm json esp_driver_spi esp_driver_i2c timing esp_driver_uart esp_driver_gpio esp_driver_mcpwm esp_timer
                   esp_wifi esp_event esp_netif nvs_flash esp_psram esp_http_server lwip)
+
+# Generate a UTC identifier at build time, including incremental app builds.
+set(version_header "${CMAKE_CURRENT_BINARY_DIR}/farid_version.h")
+add_custom_target(farid_timestamp
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${version_header} -P ${CMAKE_CURRENT_SOURCE_DIR}/timestamp.cmake
+    BYPRODUCTS ${version_header}
+    VERBATIM)
+add_dependencies(${COMPONENT_LIB} farid_timestamp)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

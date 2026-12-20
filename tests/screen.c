@@ -1,4 +1,5 @@
-#include "screen.h"
+#include "astro.h"
+#include "tx_power.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,11 +52,45 @@ int main(void)
         assert(strstr(a.rows[3], "NOT AVAILABLE"));
     }
     screen_t nav = sample(NAV,
-                          "{\"live\":false,\"position_age_s\":125,\"satellites\":7,\"used\":0,"
-                          "\"latitude\":48.2,\"longitude\":16.4}",
+                          "{\"position_age_s\":125,\"latitude\":48.169454,\"longitude\":16.372282,"
+                          "\"altitude_m\":222,\"km_h\":0,\"course\":168}",
                           0);
-    assert(!strcmp(nav.right, "2m5s") && !strcmp(nav.rows[0], "LAST POSITION"));
-    assert(strstr(nav.rows[1], "7 view / 0 used") && strstr(nav.rows[2], "48.2"));
+    assert(!strcmp(nav.right, "125s") && !strcmp(nav.rows[0], "48.169454 N"));
+    assert(!strcmp(nav.rows[1], "16.372282 E") && !strcmp(nav.rows[6], "222 m  0 km/h  168°"));
+    uint8_t pixels[1024] = {0};
+    draw_position(pixels, &nav);
+    for (int i = 0; i < 128; i++)
+        assert(!pixels[i] && !pixels[768 + i]);
+    screen_t stats = sample(
+        NAV_STAT,
+        "{\"position_age_s\":0,\"satellites\":19,\"signals\":9,\"used\":4,\"hdop\":2,\"vdop\":6}",
+        0);
+    assert(!strcmp(stats.rows[2], "SAT: 19 / 9 / 4") && strstr(stats.rows[4], "VDOP: 6.0"));
+    screen_t sys = sample(SYSTEM,
+                          "{\"ip\":\"192.168.1.105\",\"wifi\":\"STA\",\"uptime\":\"0d0h14m6s\","
+                          "\"version\":\"2026-12-20T18:51:21Z\"}",
+                          0);
+    assert(!strcmp(sys.rows[1], "UP: 0d 0h 14m 06s"));
+    assert(!strcmp(sys.rows[6], "VER: 2026-12-20T18:51:21Z"));
+    screen_t log =
+        sample(LOG, "{\"events\":[\"first\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]}", 17);
+    assert(!strcmp(log.rows[0], "first") && !strcmp(log.rows[6], "7"));
+    assert(radio_drive(4) == -9 && radio_drive(14) == 1 && radio_drive(26) == 13);
+    assert(radio_drive(27) == 15 && radio_drive(28) == 17 && radio_drive(29) < -9);
+    daily_t cache[2] = {0};
+    position_t here = {.lat = 48.169454, .lon = 16.372282, .alt = 222};
+    for (int page = SUN; page <= MOON; page++) {
+        cJSON *o = cJSON_CreateObject();
+        coordinates(page, o, here, 1797768000, cache);
+        screen_t astro;
+        layout(&astro, page, o, 0);
+        assert(strstr(astro.rows[0], "12:00Z") && strstr(astro.rows[2], "180°"));
+        if (page == MOON) {
+            assert(!strcmp(astro.rows[5], "Full: 12-24T01:28Z"));
+            assert(!strcmp(astro.rows[6], "New:  01-07T20:24Z"));
+        }
+        cJSON_Delete(o);
+    }
     screen_t sky = sample(
         SKY, "{\"satellites\":[{\"id\":\"GP07\",\"elevation\":32,\"azimuth\":185,\"snr\":41}]}", 0);
     assert(!strcmp(sky.rows[1], "GP07      185   32   41"));

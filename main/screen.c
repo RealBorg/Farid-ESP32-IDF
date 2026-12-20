@@ -30,6 +30,21 @@ static void unavailable(screen_t *v)
     strcpy(v->rows[3], "      NOT AVAILABLE");
 }
 
+static void astro_row(char *line, const char *label, const char *utc, double az, double el)
+{
+    if (!isfinite(az) || !isfinite(el)) {
+        snprintf(line, 26, "%-6s --:--Z   --   --", label);
+        return;
+    }
+    snprintf(line, 30, "%-6.6s %.5sZ %3d° %3d°", label, utc, (int)lround(az) % 360, (int)lround(el));
+}
+static void dop(char *out, double value)
+{
+    if (isfinite(value))
+        snprintf(out, 8, "%.1f", value);
+    else
+        strcpy(out, "--");
+}
 static void messages(screen_t *v, cJSON *array, unsigned cycle)
 {
     // Wrap printable messages, keeping the newest message first.
@@ -93,8 +108,8 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
     }
     double elapsed = number(o, "position_age_s");
     if (isfinite(elapsed))
-        duration_text(v->right, sizeof v->right, (unsigned)elapsed, false);
-    if (page >= NAV && page <= NAV_STAT && !isfinite(elapsed)) {
+        snprintf(v->right, sizeof v->right, "%.0fs", elapsed);
+    if (page >= NAV && page <= ECI && !isfinite(elapsed)) {
         unavailable(v);
         return;
     }
@@ -112,33 +127,41 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         return;
     }
     case SYSTEM: {
-        LINE(0, "IP  %s", text(o, "ip"));
-        LINE(1, "UP  %.21s", text(o, "uptime"));
+        LINE(0, "ESP32S3 @ %.0fMHz", number(o, "cpu_mhz"));
+        unsigned d, h, m, s;
+        if (sscanf(text(o, "uptime"), "%ud%uh%um%us", &d, &h, &m, &s) == 4)
+            LINE(1, "UP: %ud %uh %02um %02us", d, h, m, s);
+        LINE(2, "IP: %.15s [%.3s]", text(o, "ip"), text(o, "wifi"));
+        const char *ssid = text(o, "ssid");
+        LINE(3, "SSID: %.19s", ssid);
+        if (strlen(ssid) > 19)
+            LINE(4, "      %.13s", ssid + 19);
         if (isfinite(number(o, "battery_v")))
-            LINE(2, "BAT %.3f V", number(o, "battery_v"));
+            LINE(5, "BAT: %.3fV", number(o, "battery_v"));
         else
-            LINE(2, "BAT --");
-        LINE(3, "CPU %.0f MHz  OLED %.0fs", number(o, "cpu_mhz"), number(o, "display_timeout_s"));
-        LINE(4, "WiFi %s", text(o, "wifi"));
-        if (isfinite(number(o, "home_m")))
-            LINE(5, "HOME %.0f m", number(o, "home_m"));
-        LINE(6, "Free %.0f KiB", number(o, "heap_free") / 1024);
+            LINE(5, "BAT: --");
+        LINE(6, "VER: %.20s", text(o, "version"));
+        return;
+    }
+    case LOG: {
+        int y = 0;
+        cJSON *events = cJSON_GetObjectItem(o, "events");
+        for (cJSON *entry = events ? events->child : NULL; entry && y < 7; entry = entry->next) {
+            if (cJSON_IsString(entry)) {
+                LINE(y, "%.25s", entry->valuestring);
+                y++;
+            }
+        }
         return;
     }
     case RADIO:
-    case LOG:
-        messages(v, cJSON_GetObjectItem(o, page == RADIO ? "messages" : "events"), cycle);
+        messages(v, cJSON_GetObjectItem(o, "messages"), cycle);
         return;
     case RADIO_STAT:
         LINE(0, "%s", text(o, "profile"));
-        LINE(1, "%s   TX %s", cJSON_IsTrue(cJSON_GetObjectItem(o, "online")) ? "Online" : "Offline",
-             cJSON_IsTrue(cJSON_GetObjectItem(o, "tx_enabled")) ? "on" : "off");
-        LINE(2, "RX %.0f  TX %.0f", number(o, "rx"), number(o, "tx"));
-        LINE(3, "Errors %.0f", number(o, "errors"));
-        if (isfinite(number(o, "rssi"))) {
-            LINE(4, "RSSI %.1f dBm", number(o, "rssi"));
-            LINE(5, "SNR %.2f dB", number(o, "snr"));
-        }
+        LINE(2, "RX: %s TX: %s", text(o, "rx_state"), text(o, "tx_state"));
+        LINE(4, "TX Power: %.0f dBm", number(o, "tx_dbm"));
+        LINE(5, "          %.1f mW", number(o, "tx_mw"));
         return;
     case SKY:
     case TRACK:
@@ -152,50 +175,64 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         LINE(4, "Uncertainty %.0f us", number(o, "error us"));
         LINE(5, "Frequency %.0f ppb", number(o, "rate ppb"));
         return;
-    case NAV:
-    case ECEF:
-    case ECI:
-    case NAV_STAT:
-        LINE(0, "%s", cJSON_IsTrue(cJSON_GetObjectItem(o, "live")) ? "LIVE" : "LAST POSITION");
-        LINE(1, "SAT %.0f view / %.0f used", number(o, "satellites"), number(o, "used"));
-        if (page == NAV) {
-            LINE(2, "Latitude  %+.6f", number(o, "latitude"));
-            LINE(3, "Longitude %+.6f", number(o, "longitude"));
-            LINE(4, "Altitude  %.1f m", number(o, "altitude_m"));
-            LINE(5, "Speed     %.1f km/h", number(o, "km_h"));
-            LINE(6, "Course    %.1f deg", number(o, "course"));
-        } else if (page == NAV_STAT) {
-            LINE(2, "Fix %.0f  HDOP %.2f", number(o, "fix"), number(o, "hdop"));
-            LINE(3, "UART %.0f baud", number(o, "gps_baud"));
-            LINE(4, "NMEA %.0f", number(o, "valid_nmea"));
-            LINE(5, "Dropped %.0f", number(o, "queue_drops"));
-            LINE(6, "TCP clients %.0f", number(o, "tcp_clients"));
-        } else if (isfinite(number(o, "x_km"))) {
-            LINE(2, "X  %+.6f km", number(o, "x_km"));
-            LINE(3, "Y  %+.6f km", number(o, "y_km"));
-            LINE(4, "Z  %+.6f km", number(o, "z_km"));
-        } else
+    case NAV: {
+        double lat = number(o, "latitude"), lon = number(o, "longitude");
+        LINE(0, "%.6f %c", fabs(lat), lat < 0 ? 'S' : 'N');
+        LINE(1, "%.6f %c", fabs(lon), lon < 0 ? 'W' : 'E');
+        LINE(6, "%.0f m  %.0f km/h  %.0f°", number(o, "altitude_m"), number(o, "km_h"),
+             fmod(round(number(o, "course")), 360.));
+        return;
+    }
+    case NAV_STAT: {
+        if (!isfinite(elapsed) && !(number(o, "satellites") > 0)) {
             unavailable(v);
+            return;
+        }
+        LINE(0, "LAST: %s", *v->right ? v->right : "--");
+        LINE(2, "SAT: %.0f / %.0f / %.0f", number(o, "satellites"), number(o, "signals"),
+             number(o, "used"));
+        char hd[8], vd[8];
+        dop(hd, number(o, "hdop"));
+        dop(vd, number(o, "vdop"));
+        LINE(4, "HDOP: %.5s  VDOP: %.5s", hd, vd);
+        return;
+    }
+    case ECI:
+    case ECEF:
+        if (!isfinite(number(o, "x_km"))) {
+            unavailable(v);
+            return;
+        }
+        LINE(0, "X: %+.6f km", number(o, "x_km"));
+        LINE(2, "Y: %+.6f km", number(o, "y_km"));
+        LINE(4, "Z: %+.6f km", number(o, "z_km"));
+        LINE(6, "V: %.0f km/h", number(o, "km_h"));
         return;
     case SUN:
-    case MOON:
+    case MOON: {
         if (!isfinite(number(o, "azimuth_deg"))) {
             unavailable(v);
             return;
         }
-        LINE(0, "Azimuth   %.2f deg", number(o, "azimuth_deg"));
-        LINE(1, "Elevation %.2f deg", number(o, "elevation_deg"));
-        LINE(2, "Distance  %.0f km", number(o, "distance_km"));
-        LINE(4, "Rise      %s UTC", text(o, "rise_utc"));
-        LINE(5, "Transit   %s UTC", text(o, "transit_utc"));
-        LINE(6, "Set       %s UTC", text(o, "set_utc"));
+        astro_row(v->rows[0], "Now:", text(o, "now_utc"), number(o, "azimuth_deg"),
+                  number(o, "elevation_deg"));
+        astro_row(v->rows[1], "Rise:", text(o, "rise_utc"), number(o, "rise_az"),
+                  number(o, "rise_el"));
+        astro_row(v->rows[2], "Trans:", text(o, "transit_utc"), number(o, "transit_az"),
+                  number(o, "transit_el"));
+        astro_row(v->rows[3], "Set:", text(o, "set_utc"), number(o, "set_az"), number(o, "set_el"));
+        unsigned km = (unsigned)lround(number(o, "distance_km"));
+        if (km >= 1000000)
+            LINE(4, "Distance: %u.%03u.%03u km", km / 1000000, km / 1000 % 1000, km % 1000);
+        else
+            LINE(4, "Distance: %u.%03u km", km / 1000, km % 1000);
+        if (page == MOON) {
+            const char *full = text(o, "full_utc"), *next = text(o, "new_utc");
+            LINE(5, "Full: %s", strlen(full) > 5 ? full + 5 : full);
+            LINE(6, "New:  %s", strlen(next) > 5 ? next + 5 : next);
+        }
         return;
-    case BOARD:
-        LINE(0, "%s", text(o, "board"));
-        LINE(1, "%s %.0f MHz", text(o, "cpu"), number(o, "cpu_mhz"));
-        LINE(2, "IDF %.20s", text(o, "idf"));
-        LINE(3, "Reset reason %.0f", number(o, "reset_reason"));
-        return;
+    }
     }
 }
 
@@ -222,5 +259,35 @@ void draw_clock(uint8_t pixels[1024], const screen_t *v)
         int id = v->date[i] == '-' ? 10 : v->date[i] - '0';
         if (id >= 0 && id <= 10)
             glyph(pixels, 10 + i * 11, 47, calendar[id], 9, 14);
+    }
+}
+
+// Original 9x14 navigation font. A narrower point and space keep 180.000000 W on one line.
+void draw_position(uint8_t pixels[1024], const screen_t *v)
+{
+    for (int row = 0; row < 2; row++) {
+        const char *s = v->rows[row];
+        int width = 0;
+        for (const char *p = s; *p; p++)
+            width += *p == '.' ? 5 : *p == ' ' ? 6 : 11;
+        int x = (128 - width + 2) / 2;
+        for (; *s; s++) {
+            if (*s == ' ') {
+                x += 6;
+                continue;
+            }
+            if (*s == '.') {
+                glyph(pixels, x, 11 + 20 * row, decimal, 3, 14);
+                x += 5;
+                continue;
+            }
+            const char *chars = "NSEW", *h = strchr(chars, *s);
+            if (!h && (*s < '0' || *s > '9'))
+                return;
+            if (x < 0 || x + 9 > 128)
+                return;
+            glyph(pixels, x, 11 + 20 * row, h ? hemisphere[h - chars] : calendar[*s - '0'], 9, 14);
+            x += 11;
+        }
     }
 }

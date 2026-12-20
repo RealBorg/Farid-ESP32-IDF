@@ -101,7 +101,9 @@ divider. Check the reported voltage against a meter on your board.
 Invalid readings retain the last valid profile, initially 80 MHz and 30 s.
 The timeout counts from the last button action. When off, the first press
 only wakes the display, even if held. SYS STAT and `/sys_stat.json` report
-voltage, actual CPU speed, timeout, Wi-Fi state and distance when available.
+voltage, CPU speed, uptime, IP address, station status, configured SSID and
+the ISO 8601 UTC firmware build time. JSON includes timeout and distance
+when available. The former SYS STAT 2 page has been merged into SYS STAT.
 The HOME coordinates are not served as configuration fields.
 
 ## Hardware
@@ -143,20 +145,26 @@ An idle menu closes after 20 seconds.
 Visit `/` for the UTC clock. The linked pages use the same layouts as the
 OLED, including fixed digit positions, the centered date and sync status.
 Each page links to its JSON data. `/sys_stat.json` reports `uptime` as a
-duration such as `0d5h17m32s`. See `/sys_log` for recent events and
+duration such as `0d5h17m32s`. See `/sys_log` for the latest seven events, newest first, and
 `/gnss.json` for receiver diagnostics.
 
 Position pages show NOT AVAILABLE until the first fix. The last valid
-position stays in RAM when the fix is lost. Its age appears at top right.
-Only a fresh fix can affect HOME Wi-Fi decisions. NAV shows satellites
-in view separately from those used for the fix. NAV SKY works without a fix
+position stays in RAM when the fix is lost. Its age in seconds appears at top right.
+Only a fresh fix can affect HOME Wi-Fi decisions. NAV shows latitude and
+longitude in large type. ECEF speed is ground speed. ECI speed includes
+Earth rotation, assuming zero vertical velocity. NAV STAT lists satellites
+in view, with positive SNR, and used in the fix, in that order. HDOP and
+VDOP are dimensionless. Missing data appears as two dashes. NAV SKY works without a fix
 and shows ID, azimuth, elevation and signal-to-noise ratio. GSV entries
 expire after 15 seconds.
 
 NAV TRACK displays the six latest waypoints, newest first. The first valid
 dated fix starts a RAM track of up to 256 waypoints at 60-second intervals.
 Download `/nav_track.csv` before restarting. Sun/Moon angles and UTC events
-use the last known position and the clock.
+use the last known position and the clock. Rise and set times use the
+upper limb with standard refraction. Angles refer to the geometric centre.
+Moon phase times use Meeus chapter 49 and an approximate TT to UTC offset
+of 69.184 seconds. These are estimates rounded to the nearest minute.
 
 Use a trusted LAN. The raw read-only TCP stream accepts two clients. Slow
 readers are disconnected. It does not interpret GPSD commands or allow UART writes.
@@ -169,7 +177,11 @@ python tests/device.py 192.168.1.107
 ```
 
 LoRa uses the V4.3 SX1262 and FEM at 868 MHz, SF7, BW125, CR 4/5.
-`/lora` shows the seven most recent printable messages. `/lora_stat` shows the radio profile, link statistics and counters.
+`/lora` shows the seven most recent printable messages. `/lora_stat` shows readiness, radio profile and the most recently selected transmit power
+(default 14 dBm). Link statistics and counters remain in the JSON.
+Each send accepts a nominal connector power of 4–28 dBm, with estimated
+mW shown alongside. The original V4.3 FEM gain model maps that value to
+SX1262 drive. Actual output depends on the hardware.
 `/lora_send` requires enabling TX under FARID in menuconfig and a connected
 antenna. This allows anyone with LAN access to submit plaintext messages.
 It uses address and network ID framing, without encryption or automatic beacons.

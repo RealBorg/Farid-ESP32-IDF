@@ -1,8 +1,9 @@
 // Port of Farid astronomy.py. Schlyter orbital elements and lunar perturbations.
 // https://www.stjarnhimlen.se/comp/ppcomp.html, sections 4 and 9.
-#include "pages.h"
+#include "astro.h"
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
 #define RAD (3.141592653589793 / 180.)
 #define A 6378.137
 typedef struct {
@@ -97,6 +98,58 @@ static void events(bool moon, double day, vector fixed, double lat, double lon, 
         prev = cur;
     }
 }
+// Meeus, Astronomical Algorithms ch. 49. k is integral at new moon,
+// half-integral at full moon. Coefficients below are in 1e-5 days.
+static double phase_utc(double k, bool full)
+{
+    double t = k / 1236.85, t2 = t * t, e = 1 - t * (.002516 + .0000074 * t);
+    double s = RAD * (2.5534 + 29.1053567 * k - t2 * (.0000014 + .00000011 * t));
+    double m =
+        RAD * (201.5643 + 385.81693528 * k + t2 * (.0107582 + .00001238 * t - .000000058 * t2));
+    double f =
+        RAD * (160.7108 + 390.67050284 * k + t2 * (-.0016118 - .00000227 * t + .000000011 * t2));
+    double node = RAD * (124.7746 - 1.56375588 * k + t2 * (.0020672 + .00000215 * t));
+    double correction = -(full ? 40614 : 40720) * sin(m) + (full ? 17302 : 17241) * e * sin(s) +
+                        (full ? 1614 : 1608) * sin(2 * m) + (full ? 1043 : 1039) * sin(2 * f) +
+                        (full ? 734 : 739) * e * sin(m - s) - (full ? 515 : 514) * e * sin(m + s) +
+                        (full ? 209 : 208) * e * e * sin(2 * s) - 111 * sin(m - 2 * f) -
+                        57 * sin(m + 2 * f) + 56 * e * sin(2 * m + s) - 42 * sin(3 * m) +
+                        42 * e * sin(s + 2 * f) + 38 * e * sin(s - 2 * f) -
+                        24 * e * sin(2 * m - s) - 17 * sin(node) - 7 * sin(m + 2 * s) +
+                        4 * sin(2 * m - 2 * f) + 4 * sin(3 * s) + 3 * sin(m + s - 2 * f) +
+                        3 * sin(2 * m + 2 * f) - 3 * sin(m + s + 2 * f) + 3 * sin(m - s + 2 * f) -
+                        2 * sin(m - s - 2 * f) - 2 * sin(3 * m + s) + 2 * sin(4 * m);
+    static const double terms[][3] = {
+        {32.5, 299.77, .107408},   {16.5, 251.88, .016321}, {16.4, 251.83, 26.651886},
+        {12.6, 349.42, 36.412478}, {11, 84.66, 18.206239},  {6.2, 141.74, 53.303771},
+        {6, 207.14, 2.453732},     {5.6, 154.84, 7.30686},  {4.7, 34.52, 27.261239},
+        {4.2, 207.19, .121824},    {4, 291.34, 1.844379},   {3.7, 161.72, 24.198154},
+        {3.5, 239.56, 25.513099},  {2.3, 331.55, 3.592518}};
+    for (unsigned i = 0; i < sizeof terms / sizeof *terms; i++)
+        correction +=
+            terms[i][0] * sin(RAD * (terms[i][1] + k * terms[i][2] - (i ? 0 : .009173 * t2)));
+    double days =
+        10962.59766 + 29.530588861 * k + t2 * (.00015437 - .00000015 * t + .00000000073 * t2);
+    return (days + correction * 1e-5) * 86400 - 69.184; // Approximate TT minus UTC
+}
+static void phases(cJSON *o, double now, daily_t *cache)
+{
+    for (int i = 0; i < 2; i++) {
+        if (cache->phase[i] <= now || cache->phase[i] > now + 31 * 86400) {
+            double fraction = i ? .5 : 0;
+            double k = floor((now / 86400. - 10962.59766) / 29.530588861 - fraction) + fraction - 1;
+            do {
+                cache->phase[i] = phase_utc(k++, i);
+            } while (cache->phase[i] <= now);
+        }
+        time_t rounded = (time_t)(cache->phase[i] + 30);
+        struct tm utc;
+        char value[24];
+        gmtime_r(&rounded, &utc);
+        strftime(value, sizeof value, "%Y-%m-%dT%H:%MZ", &utc);
+        cJSON_AddStringToObject(o, i ? "full_utc" : "new_utc", value);
+    }
+}
 // Each caller (display or HTTP) owns its cache, so no lock spans the ephemeris calculation.
 void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache)
 {
@@ -108,11 +161,22 @@ void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache
     double theta = sidereal(day);
     if (page == ECEF || page == ECI) {
         vector v = page == ECI ? rotate(fixed, theta) : fixed;
+        // Rotation of the Earth adds eastward velocity in the inertial frame.
+        double east = p.speed * sin(p.course * RAD), north = p.speed * cos(p.course * RAD);
+        if (page == ECI)
+            east += 3600 * 7.292115e-5 * hypot(fixed.x, fixed.y);
+        cJSON_AddNumberToObject(o, "km_h", hypot(east, north));
         cJSON_AddNumberToObject(o, "x_km", v.x);
         cJSON_AddNumberToObject(o, "y_km", v.y);
         cJSON_AddNumberToObject(o, "z_km", v.z);
     } else {
         bool moon = page == MOON;
+        char clock[8];
+        time_t now = (time_t)unix_s;
+        struct tm utc;
+        gmtime_r(&now, &utc);
+        strftime(clock, sizeof clock, "%H:%M", &utc);
+        cJSON_AddStringToObject(o, "now_utc", clock);
         horizontal_t a = horizontal(moon, day, fixed, lat, lon);
         cJSON_AddNumberToObject(o, "azimuth_deg", fmod(360 + atan2(a.east, a.north) / RAD, 360));
         cJSON_AddNumberToObject(o, "elevation_deg", a.alt / RAD);
@@ -123,12 +187,25 @@ void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache
             *d = (daily_t){
                 .valid = true, .day = floor(day), .lat = p.lat, .lon = p.lon, .alt = p.alt};
             events(moon, d->day, fixed, lat, lon, d->seconds);
+            for (int i = 0; i < 3; i++)
+                if (d->seconds[i] >= 0) {
+                    horizontal_t x =
+                        horizontal(moon, d->day + d->seconds[i] / 86400., fixed, lat, lon);
+                    d->az[i] = fmod(360 + atan2(x.east, x.north) / RAD, 360);
+                    d->el[i] = x.alt / RAD;
+                }
         }
+        if (moon)
+            phases(o, unix_s, d);
+        const char *az[] = {"rise_az", "transit_az", "set_az"};
+        const char *el[] = {"rise_el", "transit_el", "set_el"};
         const char *names[] = {"rise_utc", "transit_utc", "set_utc"};
         for (int i = 0; i < 3; i++) {
             if (d->seconds[i] < 0)
                 cJSON_AddNullToObject(o, names[i]);
             else {
+                cJSON_AddNumberToObject(o, az[i], d->az[i]);
+                cJSON_AddNumberToObject(o, el[i], d->el[i]);
                 char value[16];
                 int minutes = (d->seconds[i] + 30) / 60;
                 if (minutes >= 1440)
