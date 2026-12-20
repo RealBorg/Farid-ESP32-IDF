@@ -1,0 +1,3 @@
+idf_component_register(SRCS "main.c" "receiver.c" "network.c"
+    PRIV_REQUIRES timing esp_driver_uart esp_driver_gpio esp_driver_mcpwm esp_timer
+                  esp_wifi esp_event esp_netif nvs_flash esp_psram esp_http_server lwip)

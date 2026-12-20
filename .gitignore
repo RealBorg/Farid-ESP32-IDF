@@ -1,0 +1,6 @@
+/build*/
+/sdkconfig
+/sdkconfig.old
+/sdkconfig.local
+/managed_components/
+/kconfgen_tmp*.old

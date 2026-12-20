@@ -1,0 +1,15 @@
+menu "FARID"
+    config FARID_SSID
+        string "Wi-Fi station SSID"
+        default ""
+    config FARID_PASSWORD
+        string "Wi-Fi password"
+        default ""
+    config FARID_BIAS_MS
+        int "Uncalibrated NMEA bias uncertainty (ms, three sigma)"
+        range 1 1000
+        default 45
+    config FARID_PPS
+        bool "Use GPIO41 hardware PPS capture"
+        default y
+endmenu

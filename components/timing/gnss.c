@@ -1,0 +1,167 @@
+#include "timing.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int digits(const char *s, int n)
+{
+    int v = 0;
+    for (int i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        v = v * 10 + s[i] - '0';
+    }
+    return v;
+}
+// Gregorian calendar for the supported 2020..2099 range. No libc timezone.
+static int64_t midnight(int y, int m, int d)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (y < 2020 || y > 2099 || m < 1 || m > 12 || d < 1)
+        return 0;
+    int count = 18262;
+    for (int i = 2020; i < y; i++)
+        count += 365 + (i % 4 == 0);
+    for (int i = 1; i <= m; i++) {
+        int limit = days[i - 1] + (i == 2 && y % 4 == 0);
+        if (i == m)
+            return d <= limit ? (int64_t)(count + d - 1) * 86400 : 0;
+        count += limit;
+    }
+    return 0;
+}
+void pulse(receiver_t *r, int64_t t)
+{
+    int64_t dt = t - r->edge;
+    if (t <= r->edge)
+        return;
+    r->previous = dt >= 950000 && dt <= 1050000 ? r->edge : 0;
+    r->edge = t;
+}
+static void pair_time(receiver_t *r)
+{
+    if (!r->date || !r->gga_tick || r->date % 86400 != r->tod ||
+        llabs(r->date_tick - r->gga_tick) > 2500000)
+        return;
+    int64_t tick = r->gga_tick;
+    if (tick <= r->map.tick)
+        return;
+    bool signal = r->signal && llabs(tick - r->signal) <= 15 * SECOND;
+    source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
+    int64_t utc = r->date * SECOND + r->frac + r->wire + llround(r->delay.value);
+    int64_t edge = r->gga_edge, lag = tick - edge;
+    int64_t extra = lag - r->wire - r->frac;
+    // Do not assign a buffered sentence to a newer pulse during date parsing.
+    if (edge && src != COARSE && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
+        llabs(extra) <= 250000) {
+        int64_t dt = edge - r->paired;
+        if (r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
+            if (r->map.pairs < 3)
+                r->map.pairs++;
+        } else
+            r->map.pairs = 1;
+        r->paired_epoch = r->date;
+        r->paired = edge;
+        if (r->map.pairs == 3) {
+            int64_t corr = lag * r->map.ppb / 1000000000;
+            calibrate(r, extra + corr, tick);
+            utc = r->date * SECOND + lag + corr;
+            src = PPS;
+        }
+    } else
+        r->map.pairs = 0;
+    discipline(r, utc, tick, src);
+}
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
+{
+    if (len < 12 || len > 250 || line[0] != '$' || line[6] != ',')
+        return false;
+    size_t n = len;
+    while (n && (line[n - 1] == '\r' || line[n - 1] == '\n'))
+        n--;
+    if (n < 10 || line[n - 3] != '*')
+        return false;
+    unsigned sum = 0;
+    for (size_t i = 1; i < n - 3; i++) {
+        if (line[i] < 32 || line[i] > 126 || line[i] == '*')
+            return false;
+        sum ^= line[i];
+    }
+    if (hexval(line[n - 2]) != (int)(sum >> 4) || hexval(line[n - 1]) != (int)(sum & 15))
+        return false;
+    char buf[251], *fields[32];
+    int count = 1;
+    memcpy(buf, line, n - 3);
+    buf[n - 3] = 0;
+    fields[0] = buf;
+    for (char *p = buf; *p; p++)
+        if (*p == ',') {
+            if (count == 32)
+                return false;
+            *p = 0;
+            fields[count++] = p + 1;
+        }
+    char *type = buf + 3;
+    if (!strcmp(type, "GSV")) {
+        for (int i = 7; i < count; i += 4) {
+            int size = strlen(fields[i]);
+            if (size && size <= 2 && digits(fields[i], size) > 0)
+                r->signal = tick;
+        }
+        return true;
+    }
+    const char *t = fields[1];
+    if (strlen(t) < 6)
+        return false;
+    int h = digits(t, 2), m = digits(t + 2, 2), s = digits(t + 4, 2);
+    if (h < 0 || m < 0 || s < 0 || h >= 24 || m >= 60 || s >= 60)
+        return false;
+    int frac = 0, scale = 100000;
+    if (t[6]) {
+        if (t[6] != '.' || !t[7])
+            return false;
+        for (int i = 7; t[i]; i++) {
+            if (t[i] < '0' || t[i] > '9')
+                return false;
+            frac += (t[i] - '0') * scale;
+            scale /= 10;
+        }
+    }
+    int tod = h * 3600 + m * 60 + s;
+    if (!strcmp(buf, "$GNGGA") && count >= 9) {
+        if (strlen(fields[6]) != 1 || digits(fields[6], 1) < 0)
+            return false;
+        r->tod = tod;
+        r->frac = frac;
+        r->fixed = fields[6][0] >= '1' && fields[6][0] <= '5';
+        r->gga_tick = tick;
+        r->wire = (int)(len * 10000000ULL / 9600);
+        r->gga_edge = !r->previous ? 0 : tick < r->edge ? r->previous : r->edge;
+    } else {
+        int64_t day = 0;
+        if (!strcmp(type, "RMC") && count >= 10 && strlen(fields[9]) == 6 &&
+            digits(fields[9], 6) >= 0 && (!strcmp(fields[2], "A") || !strcmp(fields[2], "V"))) {
+            const char *d = fields[9];
+            day = midnight(2000 + digits(d + 4, 2), digits(d + 2, 2), digits(d, 2));
+        } else if (!strcmp(type, "ZDA") && count >= 5 && strlen(fields[2]) == 2 &&
+                   strlen(fields[3]) == 2 && strlen(fields[4]) == 4) {
+            day = midnight(digits(fields[4], 4), digits(fields[3], 2), digits(fields[2], 2));
+        }
+        if (!day)
+            return false;
+        r->date = day + tod;
+        r->date_tick = tick;
+    }
+    pair_time(r);
+    return true;
+}

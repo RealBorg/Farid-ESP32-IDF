@@ -1,0 +1,153 @@
+#include "farid.h"
+#include "driver/gpio.h"
+#include "driver/mcpwm_cap.h"
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include <inttypes.h>
+
+static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
+static mapping_t published;
+static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
+
+mapping_t snapshot(void)
+{
+    portENTER_CRITICAL(&guard);
+    mapping_t m = published;
+    portEXIT_CRITICAL(&guard);
+    return m;
+}
+#if CONFIG_FARID_PPS
+static QueueHandle_t captures;
+static int64_t origin;
+static uint32_t per_us;
+static bool aligned;
+static bool IRAM_ATTR capture(mcpwm_cap_channel_handle_t chan,
+                              const mcpwm_capture_event_data_t *event, void *arg)
+{
+    BaseType_t wake = pdFALSE;
+    xQueueSendFromISR(captures, &event->cap_value, &wake);
+    return wake == pdTRUE;
+}
+static void start_pps(void)
+{
+    static StaticQueue_t storage;
+    static uint32_t counts[8];
+    captures = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts, &storage);
+    ESP_ERROR_CHECK(captures ? ESP_OK : ESP_ERR_NO_MEM);
+    mcpwm_cap_timer_handle_t timer;
+    mcpwm_capture_timer_config_t cfg = {.group_id = 0, .clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT};
+    ESP_ERROR_CHECK(mcpwm_new_capture_timer(&cfg, &timer));
+    uint32_t hz;
+    ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(timer, &hz));
+    ESP_ERROR_CHECK(hz && hz % 1000000 == 0 ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
+    per_us = hz / 1000000;
+    mcpwm_cap_channel_handle_t channel;
+    mcpwm_capture_channel_config_t input = {.gpio_num = 41, .prescale = 1, .flags.pos_edge = true};
+    ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &channel));
+    mcpwm_capture_event_callbacks_t callbacks = {.on_cap = capture};
+    ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, NULL));
+    ESP_ERROR_CHECK(mcpwm_capture_timer_enable(timer));
+    ESP_ERROR_CHECK(mcpwm_capture_timer_start(timer));
+    ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
+    // Calibrate the counter epoch before releasing GNSS reset. Both clocks
+    // run from the board crystal. Keep power management/light sleep disabled.
+    int64_t before = esp_timer_get_time();
+    ESP_ERROR_CHECK(mcpwm_capture_channel_trigger_soft_catch(channel));
+    int64_t after = esp_timer_get_time();
+    uint32_t count;
+    if (!xQueueReceive(captures, &count, pdMS_TO_TICKS(100)) || after - before > 100) {
+        ESP_LOGW("pps", "alignment failed; continuing with NMEA");
+        ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
+        return;
+    }
+    aligned = true;
+    origin = (before + after) / 2 - count / per_us;
+    ESP_LOGI("pps", "capture %" PRIu32 " Hz, alignment window %" PRId64 " us", hz, after - before);
+}
+static void drain_pps(void)
+{
+    uint32_t count;
+    while (xQueueReceive(captures, &count, 0)) {
+        // Pick the nearest counter wrap using task time. Scheduling latency
+        // cancels out; the hardware edge, not the task wakeup, defines phase.
+        int64_t now = esp_timer_get_time();
+        int64_t t = capture_us(origin, per_us, count, now);
+        if (now - t < 1500000 && t <= now + 100)
+            pulse(&receiver, t);
+    }
+}
+#endif
+
+static void uart_task(void *arg)
+{
+    uint8_t bytes[512];
+    char line[250];
+    size_t used = 0;
+    int64_t logged = 0;
+    for (;;) {
+        int n = uart_read_bytes(UART_NUM_1, bytes, 1, pdMS_TO_TICKS(20));
+        if (n > 0) {
+            int more = uart_read_bytes(UART_NUM_1, bytes + 1, sizeof(bytes) - 1, 0);
+            if (more > 0)
+                n += more;
+        }
+        int64_t now = esp_timer_get_time();
+#if CONFIG_FARID_PPS
+        if (aligned)
+            drain_pps();
+#endif
+        for (int i = 0; i < n; i++) {
+            if (bytes[i] == '$')
+                used = 0;
+            if (used == sizeof line || (!used && bytes[i] != '$'))
+                continue;
+            line[used++] = bytes[i];
+            if (bytes[i] != '\n')
+                continue;
+            int64_t tick = now - (n - i - 1) * 10000000LL / 9600;
+            if (sentence(&receiver, line, used, tick)) {
+                portENTER_CRITICAL(&guard);
+                published = receiver.map;
+                portEXIT_CRITICAL(&guard);
+            }
+            used = 0;
+        }
+        if (now - logged >= 10 * SECOND) {
+            mapping_t m = receiver.map;
+            ESP_LOGI("gnss", "source %d fresh %d pairs %u utc_us %" PRId64 " uncertainty %d us",
+                     m.source, fresh(m, now), (unsigned)m.pairs,
+                     m.source ? utc_at(m, now) : INT64_C(0), (int)m.uncertainty);
+            logged = now;
+        }
+    }
+}
+void receiver_start(void)
+{
+    gpio_config_t pins = {.pin_bit_mask = (1ULL << 34) | (1ULL << 40) | (1ULL << 42),
+                          .mode = GPIO_MODE_OUTPUT};
+    ESP_ERROR_CHECK(gpio_config(&pins));
+    ESP_ERROR_CHECK(gpio_set_level(42, 0));
+    ESP_ERROR_CHECK(gpio_set_level(34, 0));
+    ESP_ERROR_CHECK(gpio_set_level(40, 1));
+    uart_config_t cfg = {.baud_rate = 9600,
+                         .data_bits = UART_DATA_8_BITS,
+                         .parity = UART_PARITY_DISABLE,
+                         .stop_bits = UART_STOP_BITS_1,
+                         .source_clk = UART_SCLK_DEFAULT};
+    ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, 38, 39, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 4096, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_1, 1));
+#if CONFIG_FARID_PPS
+    start_pps();
+#endif
+    vTaskDelay(pdMS_TO_TICKS(150));
+    ESP_ERROR_CHECK(gpio_set_level(42, 1));
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 6144, NULL, 18, NULL, 1) == pdPASS
+                        ? ESP_OK
+                        : ESP_ERR_NO_MEM);
+}
