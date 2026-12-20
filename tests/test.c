@@ -37,6 +37,14 @@ static void acquisition(void)
     assert(feed(&r, "GNZDA,000019,01,01,2020", 18003000));
     assert(!fresh(r.map, 18004000));
 }
+static void configured_uart(void)
+{
+    receiver_t r = {.baud = 115200, .calibration = -1200};
+    assert(feed(&r, "GNGGA,000002.000,,,,,0,00,99.9,,,,,,", 1002000));
+    assert(feed(&r, "GNZDA,000002,01,01,2020", 1003000));
+    assert(r.map.wire == 3645);
+    assert(r.map.utc == 1577836802LL * SECOND + 3645 - 1200);
+}
 static void lock(void)
 {
     receiver_t r = {.bias = 45000};
@@ -129,6 +137,7 @@ int main(void)
         assert(capture_us(321, 80, count, t + 321 + 12345) == t + 321);
     }
     acquisition();
+    configured_uart();
     lock();
     filter();
     discontinuity();

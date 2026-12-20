@@ -48,7 +48,7 @@ static void pair_time(receiver_t *r)
         return;
     bool signal = r->signal && llabs(tick - r->signal) <= 15 * SECOND;
     source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
-    int64_t utc = r->date * SECOND + r->frac + r->wire + llround(r->delay.value);
+    int64_t utc = r->date * SECOND + r->frac + r->wire + llround(r->delay.value) + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
     int64_t extra = lag - r->wire - r->frac;
     // Do not assign a buffered sentence to a newer pulse during date parsing.
@@ -145,7 +145,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
         r->frac = frac;
         r->fixed = fields[6][0] >= '1' && fields[6][0] <= '5';
         r->gga_tick = tick;
-        r->wire = (int)(len * 10000000ULL / 9600);
+        r->wire = (int)(len * 10000000ULL / (r->baud ? r->baud : 9600));
         r->gga_edge = !r->previous ? 0 : tick < r->edge ? r->previous : r->edge;
     } else {
         int64_t day = 0;

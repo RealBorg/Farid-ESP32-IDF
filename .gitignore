@@ -4,3 +4,9 @@
 /sdkconfig.local
 /managed_components/
 /kconfgen_tmp*.old
+
+/*.csv
+!/partitions.csv
+!/example.csv
+*.bin
+__pycache__/

@@ -20,7 +20,6 @@ mapping_t snapshot(void)
     portEXIT_CRITICAL(&guard);
     return m;
 }
-#if CONFIG_FARID_PPS
 static QueueHandle_t captures;
 static int64_t origin;
 static uint32_t per_us;
@@ -80,7 +79,6 @@ static void drain_pps(void)
             pulse(&receiver, t);
     }
 }
-#endif
 
 static void uart_task(void *arg)
 {
@@ -96,10 +94,8 @@ static void uart_task(void *arg)
                 n += more;
         }
         int64_t now = esp_timer_get_time();
-#if CONFIG_FARID_PPS
         if (aligned)
             drain_pps();
-#endif
         for (int i = 0; i < n; i++) {
             if (bytes[i] == '$')
                 used = 0;
@@ -108,7 +104,7 @@ static void uart_task(void *arg)
             line[used++] = bytes[i];
             if (bytes[i] != '\n')
                 continue;
-            int64_t tick = now - (n - i - 1) * 10000000LL / 9600;
+            int64_t tick = now - (n - i - 1) * 10000000LL / settings.baud;
             if (sentence(&receiver, line, used, tick)) {
                 portENTER_CRITICAL(&guard);
                 published = receiver.map;
@@ -127,13 +123,16 @@ static void uart_task(void *arg)
 }
 void receiver_start(void)
 {
+    receiver.baud = settings.baud;
+    receiver.calibration = settings.calibration;
+    restore_clock(&receiver);
     gpio_config_t pins = {.pin_bit_mask = (1ULL << 34) | (1ULL << 40) | (1ULL << 42),
                           .mode = GPIO_MODE_OUTPUT};
     ESP_ERROR_CHECK(gpio_config(&pins));
     ESP_ERROR_CHECK(gpio_set_level(42, 0));
     ESP_ERROR_CHECK(gpio_set_level(34, 0));
     ESP_ERROR_CHECK(gpio_set_level(40, 1));
-    uart_config_t cfg = {.baud_rate = 9600,
+    uart_config_t cfg = {.baud_rate = settings.baud,
                          .data_bits = UART_DATA_8_BITS,
                          .parity = UART_PARITY_DISABLE,
                          .stop_bits = UART_STOP_BITS_1,
@@ -142,9 +141,8 @@ void receiver_start(void)
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, 38, 39, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 4096, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_1, 1));
-#if CONFIG_FARID_PPS
-    start_pps();
-#endif
+    if (settings.pps)
+        start_pps();
     vTaskDelay(pdMS_TO_TICKS(150));
     ESP_ERROR_CHECK(gpio_set_level(42, 1));
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 6144, NULL, 18, NULL, 1) == pdPASS

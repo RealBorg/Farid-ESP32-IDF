@@ -54,21 +54,21 @@ static esp_err_t status(httpd_req_t *req)
     char body[768], epoch[32] = "null";
     if (m.source)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
-    int n = snprintf(body, sizeof body,
-                     "{\"source\":\"%s\",\"ntp_available\":%s,\"utc_us\":%s,\"age_us\":%" PRId64 ","
-                     "\"frequency_ppb\":%" PRId32 ",\"uncertainty_us\":%" PRId32
-                     ",\"pps_pairs\":%" PRIu32 ","
-                     "\"gps_baud\":9600,\"wire_delay_us\":%" PRId32 ",\"latency_calibrated\":%s,"
-                     "\"effective_latency_us\":%" PRId32 ",\"phase_resets\":%" PRIu32
-                     ",\"raw_offset_us\":%" PRId64 ",\"last_step_us\":%" PRId64 ","
-                     "\"last_step_tick_us\":%" PRId64 ",\"sample_tick_us\":%" PRId64 ","
-                     "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
-                     "\"phase_sigma_us\":%" PRIu32 ",\"frequency_sigma_ppb\":%" PRIu32 "}",
-                     m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : names[m.source],
-                     fresh(m, now) ? "true" : "false", epoch, m.source ? now - m.tick : INT64_C(-1),
-                     m.ppb, m.uncertainty, m.pairs, m.wire, m.calibrated ? "true" : "false",
-                     m.latency, m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma,
-                     m.pps_sigma, m.phase_sigma, m.rate_sigma_ppb);
+    int n = snprintf(
+        body, sizeof body,
+        "{\"source\":\"%s\",\"ntp_available\":%s,\"utc_us\":%s,\"age_us\":%" PRId64 ","
+        "\"frequency_ppb\":%" PRId32 ",\"uncertainty_us\":%" PRId32 ",\"pps_pairs\":%" PRIu32 ","
+        "\"gps_baud\":%" PRIu32 ",\"wire_delay_us\":%" PRId32 ",\"latency_calibrated\":%s,"
+        "\"effective_latency_us\":%" PRId32 ",\"phase_resets\":%" PRIu32
+        ",\"raw_offset_us\":%" PRId64 ",\"last_step_us\":%" PRId64 ","
+        "\"last_step_tick_us\":%" PRId64 ",\"sample_tick_us\":%" PRId64 ","
+        "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
+        "\"phase_sigma_us\":%" PRIu32 ",\"frequency_sigma_ppb\":%" PRIu32 "}",
+        m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : names[m.source],
+        fresh(m, now) ? "true" : "false", epoch, m.source ? now - m.tick : INT64_C(-1), m.ppb,
+        m.uncertainty, m.pairs, settings.baud, m.wire, m.calibrated ? "true" : "false", m.latency,
+        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, m.phase_sigma,
+        m.rate_sigma_ppb);
     if (n < 0 || (size_t)n >= sizeof body)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
@@ -88,13 +88,24 @@ void network_start(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(esp_netif_create_default_wifi_sta() ? ESP_OK : ESP_FAIL);
+    esp_netif_t *sta = esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(sta ? ESP_OK : ESP_FAIL);
+    if (settings.hostname[0])
+        ESP_ERROR_CHECK(esp_netif_set_hostname(sta, settings.hostname));
+    if (settings.address.ip.addr) {
+        ESP_ERROR_CHECK(esp_netif_dhcpc_stop(sta));
+        ESP_ERROR_CHECK(esp_netif_set_ip_info(sta, &settings.address));
+        if (settings.dns.ip.u_addr.ip4.addr)
+            ESP_ERROR_CHECK(esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &settings.dns));
+    }
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, events, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, events, NULL));
-    wifi_config_t cfg = {.sta = {.ssid = CONFIG_FARID_SSID, .password = CONFIG_FARID_PASSWORD}};
+    wifi_config_t cfg = {0};
+    memcpy(cfg.sta.ssid, settings.ssid, sizeof cfg.sta.ssid);
+    memcpy(cfg.sta.password, settings.password, sizeof cfg.sta.password);
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());

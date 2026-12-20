@@ -1,3 +1,6 @@
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_timer.h"
 #include "farid.h"
 #include "esp_log.h"
 #include "esp_psram.h"
@@ -6,10 +9,16 @@
 void app_main(void)
 {
     ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
+    load_settings();
     receiver_start();
-    if (CONFIG_FARID_SSID[0]) {
-        ESP_ERROR_CHECK(nvs_flash_init());
+    if (settings.ssid[0] && ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_init()) == ESP_OK)
         network_start();
-    } else
-        ESP_LOGW("farid", "Receiver only: set FARID SSID in menuconfig for NTP");
+    else
+        ESP_LOGW("farid", "Receiver only: provision Wi-Fi with configure.py");
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(900000));
+        mapping_t m = snapshot();
+        if (fresh(m, esp_timer_get_time()))
+            save_clock(m);
+    }
 }

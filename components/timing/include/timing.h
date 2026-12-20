@@ -26,7 +26,7 @@ typedef struct {
     sample_t last[2], window;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
     int64_t date, date_tick, gga_tick, gga_edge;
-    int tod, frac, wire, bias;
+    int tod, frac, wire, bias, baud, calibration;
     bool fixed;
     double delay_noise;
     int candidates[5], run;

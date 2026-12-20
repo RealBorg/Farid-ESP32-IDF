@@ -1,0 +1,30 @@
+"""Offline provisioning tests with the activated ESP-IDF environment."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+template = (root / "example.csv").read_text()
+static = template.replace("ip,data,string,", "ip,data,string,192.168.1.106").replace(
+    "ssid,data,string,", 'ssid,data,string,"test,ssid"'
+).replace("9600", "115200").replace("i32,0", "i32,-1200")
+
+
+def check(data, valid):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "device.csv"
+        path.write_text(data)
+        result = subprocess.run([sys.executable, root / "configure.py", "--check", path],
+                                capture_output=True)
+        assert (result.returncode == 0) == valid, result.stderr
+
+
+check(template, True)
+check(static, True)
+check(static.replace("192.168.1.106", "192.168.2.106"), False)
+check(static.replace("115200", "0"), False)
+check(static.replace("u8,1", "u8,2"), False)
+check(static + "ssid,data,string,extra\n", False)
+check(static.replace("password,data", "password,file"), False)
+print("Provisioning tests passed")

@@ -17,26 +17,58 @@ app partition and the USB Serial/JTAG console.
 git clone https://github.com/RealBorg/Farid-ESP32-IDF.git
 cd Farid-ESP32-IDF
 idf.py set-target esp32s3
-idf.py menuconfig
 idf.py build
 ```
 
-Open **FARID** in menuconfig. Set a 2.4 GHz station SSID and password to
-enable UDP/123 and HTTP/80. An empty SSID builds a receiver-only image with
-serial logging. The same menu controls PPS and NMEA bias uncertainty.
-Keep sdkconfig and configured binaries private because they contain credentials.
+Run `idf.py set-target esp32s3` once when migrating from the previous layout.
+It resets local build settings. Keep any old sdkconfig backups private because
+they may contain credentials. The new build uses `partitions.csv`. The app
+and system NVS retain their offsets. Two 24 KiB NVS partitions follow the app.
+The FARID menu now controls only the initial uncertainty and unprovisioned PPS default.
 
 **Back up the board first.** Flashing replaces the existing bootloader,
 partition table and application. Copy any MicroPython files, settings and
 tracks you need before flashing. Use a spare board for the initial test.
 
 ```sh
-idf.py -p /dev/ttyACM0 flash monitor
+idf.py -p /dev/ttyACM0 flash
+umask 077
+cp example.csv farid-106.csv
+# Edit farid-106.csv before continuing
+./configure.py --check farid-106.csv
+./configure.py /dev/ttyACM0 farid-106.csv
+idf.py -p /dev/ttyACM0 monitor
 ```
 
 Substitute your actual serial device. Exit the monitor with Ctrl+].
 The console reports PSRAM size, capture alignment, GNSS status every
-10 seconds and the DHCP address. No display output is expected.
+10 seconds and the station IP address. No display output is expected.
+
+## Device configuration
+
+Use a private copy of [example.csv](example.csv) for each board. Keep all
+rows. Use CSV quoting for commas and double embedded quotes. Device CSVs
+in the repo root are ignored except the tracked template and partition table.
+Credentials are plaintext both in the CSV and on flash. Keep the template empty.
+
+- Set `ssid` and `password` for 2.4 GHz Wi-Fi. An empty SSID runs GNSS only.
+  Missing or unreadable configuration also starts in receiver-only mode.
+- Set `hostname` to a unique host label. An empty `ip` uses DHCP and ignores
+  the remaining IPv4 fields. For static configuration fill in `ip`, `netmask`,
+  `gateway` and optionally `dns`. For example change the IP row to
+  `ip,data,string,192.168.1.106`. Avoid conflicts with the DHCP pool.
+- Match `gps_baud` to the receiver. Set `pps` to 1 for GPIO41 capture or 0
+  for NMEA only. Signed `calibration_us` adds to the NMEA UTC estimate in
+  addition to wire time and learned delay. It never shifts PPS observations.
+
+Close the serial monitor before provisioning. The wrapper validates the file,
+generates a temporary NVS image and uses ESP-IDF parttool to replace only
+`farid_cfg` by name. Use `--check` for offline validation. Reset the board
+after writing if needed. Repeat only the provisioning command for settings
+changes. Use `idf.py -p /dev/ttyACM0 app-flash` for subsequent firmware
+updates with the same layout. A full flash erase destroys both settings and state.
+
+## Hardware
 
 | L76K connection | ESP32-S3 GPIO |
 | --- | --- |
@@ -48,8 +80,7 @@ The console reports PSRAM size, capture alignment, GNSS status every
 | Reset, active low | 42 |
 
 The receiver must already output GNGGA and a matching RMC or ZDA at
-9600 baud, 8N1. A receiver left at 115200 by another firmware needs to
-be returned to 9600 first. This build sends no configuration commands.
+the configured baud rate (default 9600), 8N1. This build sends no configuration commands.
 Avoid using these pin assignments on other boards.
 
 ## Check the time service
@@ -107,8 +138,11 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
 - Separate scalar filters track phase, frequency and additional receiver
   latency. NMEA and PPS observation noise start at 1 and 3 ms respectively.
   The initial 45 ms NMEA bias allowance is configurable. Calibration learned
-  from PPS ages during holdover and is discarded on reboot. No flash writes
-  are needed for calibration. UTC is virtual and independent of the OS RTC.
+  from PPS ages during holdover. Every 15 minutes the main task can save a
+  changed estimate to `farid_state` while PPS is fresh and frequency sigma
+  is at most 10 ppm. Delay, frequency and checkpoint count survive network
+  changes. On reboot, matching baud allows a warm start with full initial
+  uncertainty until fresh PPS calibration. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
 - NTPv3/v4 server mode uses IPv4 and a fixed 16-client Xleave history keyed
   by IP. Send completion approximates stack handoff. Wi-Fi RX and TX
   timestamps are software estimates. The precision exponent is a provisional
@@ -122,3 +156,5 @@ timing component as the firmware, including signal-only service, invalid input,
 calendar conversion, capture rollover, PPS lock and fallback, frequency
 tracking, delayed callbacks, NTP packet fields and Xleave invalidation.
 The hardware drivers still require a board test.
+
+Run `python tests/configure_test.py` in the activated ESP-IDF environment for offline CSV and NVS image tests.
