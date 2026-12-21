@@ -248,9 +248,9 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
   dates (2020–2099), accounts for sentence wire time, and uses the dated
   sentence for the calendar. UART buffering, receiver epoch errors and
   incorrect pulse association remain possible sources of bias.
-- Separate scalar filters track phase, frequency and additional receiver
-  latency. NMEA and PPS observation noise start at 1 and 3 ms respectively.
-  The initial 45 ms NMEA bias allowance is configurable. Every 15 minutes the main task can save a
+- Separate phase/frequency fits track hardware PPS and serial time.
+  The configurable 45 ms NMEA bias allowance is a startup prior for unknown
+  receiver delay. Every 15 minutes the main task can save a
   changed estimate to `farid_state` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
@@ -269,34 +269,60 @@ Three consecutive matched pulses establish PPS phase immediately and
 invalidate old interleaved timestamps. Only the PPS rate filter (including
 a matching restored checkpoint) seeds the new lock.
 
-After PPS loss, predict from the last discipline point without rounding
-away fractional rate corrections each second. The projected error in µs is
-`previous_error + 3*t*sqrt(rate_variance + q*t/3)` with seconds, ppm and a
-frequency random walk of q = 0.0004 ppm²/s. This model and the following
-thresholds are engineering estimates awaiting validation on hardware.
+PPS measurements use the hardware edge timestamp directly. The estimator
+compares frequency averages over adjacent intervals of 1, 2, 4, ... up to
+32768 pulses. It estimates edge noise at the shortest scale and looks for
+excess variation above that noise on longer scales. It retains an estimate
+of the statistical resolution when drift is too small to resolve. Measurement
+triples never span a gap. Each board learns its own frequency random walk
+`q` in ppm²/s. The startup alignment window contributes a shared uncertainty
+that additional edges cannot average away.
 
-- Keep observing wire- and latency-corrected GGA with a rolling median of
-  nine frequency-adjusted samples. Reset the window on gaps over 2.5 s or
-  changes between fix, signal only and no signal.
-- During the first 30 s, learn a temporary change in GGA delay when both
-  predicted error and robust scatter are below 5 ms. Freeze it for that
-  mode so later drift cannot be mistaken for receiver latency. The error
-  budget includes the calibration error, a 15 ms systematic allowance,
-  three robust sigmas (1.4826 × median absolute deviation), and rate error
-  across the window. Without an early estimate, reserve at least the
-  configured NMEA bias allowance or 15 ms, whichever is greater.
-- Wait at least 300 s after PPS loss. Use NMEA only when its estimated
-  error is lower than coasting, its latest sample agrees with the window,
-  and the corrected residual is within 250 ms. Limit phase adjustments
-  to 500 µs per observation. Serial rate correction requires a further
-  window of at least 300 s with lower slope variance than the oscillator.
-  It cannot overwrite the PPS checkpoint. With no signal, coast only.
+During holdover, the state consists of phase (µs), rate (ppm), their
+variances Pxx and Pyy and cross-covariance Pxy. For elapsed seconds t:
 
-In `/time_stat.json`, `pps_age_us` is -1 until lock. `hold_error_us` is the
-predicted error before the latest steering decision (zero outside fallback).
-Once the filter fills, compare it with `nmea_error_us`. `nmea_bias_us` is the
-temporary amount subtracted from the serial estimate, and `nmea_residual_us`
-is the remaining signed serial minus predicted time before correction.
+- Pxx grows by 2 t Pxy + t² Pyy + q t³/3.
+- Pxy grows by t Pyy + q t²/2.
+- Pyy grows by q t.
+
+NTP dispersion includes frequency uncertainty and integrated walk between
+samples. Three-sigma values are estimates under this model. Abrupt thermal
+changes, correlated delays and bad UTC labels can exceed them.
+
+### NMEA after PPS loss
+
+- Estimate timestamp scatter robustly from second differences. These
+  cancel a constant phase offset and constant rate at the nominal 1 Hz.
+  A rolling nine-sample median rejects isolated bursts. Gaps over 2.5 s
+  and changes of fix or signal state restart the serial fit.
+- Compare the first stable block against the projected PPS clock. Accept
+  a latency change only if its estimated variance (including the grown
+  PPS uncertainty and median sampling error) improves on the configured
+  prior. Freeze the result for this mode. This avoids learning oscillator
+  drift as receiver delay.
+- Include shared calibration uncertainty and measured receiver jitter in
+  the serial phase budget. A constant delay cancels in frequency, so the
+  serial rate estimate can improve with observation span. Its uncertainty
+  also accounts for oscillator wander. Changing delay can still mimic drift.
+- Compare phase and rate separately on each usable observation. Use only
+  the components with smaller estimated errors at reporting precision. A
+  rate-only update retains HOLD and the last phase reference timestamp.
+  When combining estimates with unknown correlation, propagate the upper
+  covariance bound. No fixed timeout or fixed fallback phase floor applies.
+  Keep a 500 ppm slew limit and reject serial epoch slips over 250 ms.
+  No serial correction is made without a recent satellite signal or fix.
+
+### Reading /time_stat.json
+
+- `pps_age_us` is -1 until lock. `rate_walk_ppm2_s` is the PPS estimate of q.
+- `hold_error_us` and `nmea_error_us` are competing phase error estimates
+  before the latest correction. `nmea_bias_us` is the temporary serial bias
+  subtracted, and `nmea_residual_us` is corrected serial minus predicted UTC.
+- Compare `oscillator_rate_sigma_ppb` with `nmea_rate_sigma_ppb` to see the
+  frequency decision. `nmea_rate_used` reports an update on this observation.
+  `frequency_sigma_ppb` describes the resulting clock. Serial comparison
+  fields appear only for usable fallback samples.
+
 For a bench test, log these fields once per second through PPS loss and
 return. Check the first reacquired `last_step_us` against the previous
 `uncertainty_us`. No home coordinates or network changes are required.

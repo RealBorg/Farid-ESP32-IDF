@@ -111,8 +111,8 @@ void restore_clock(receiver_t *r)
         c.ppb < -500000 || c.ppb > 500000)
         return;
     saved = c;
-    r->delay.value = c.delay;
-    r->rate.value = c.ppb / 1000.;
+    r->delay = c.delay;
+    r->initial_ppm = c.ppb / 1000.;
     ESP_LOGI("state", "Restored PPS checkpoint %u", (unsigned)c.checkpoints);
 }
 

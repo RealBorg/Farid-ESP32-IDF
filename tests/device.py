@@ -47,7 +47,10 @@ for page in pages + ["gnss"]:
         assert not {"uart_bytes", "valid_nmea"}.intersection(data)
     if page == "time_stat":
         assert data["pps_age_us"] >= -1 and data["hold_error_us"] >= 0
+        assert data["rate_walk_ppm2_s"] >= 0
         if "nmea_error_us" in data:
+            if data["nmea_rate_used"]:
+                assert data["nmea_rate_sigma_ppb"] < data["oscillator_rate_sigma_ppb"]
             assert "nmea_residual_us" in data and "nmea_bias_us" in data
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 assert fetch("nav_track.csv").startswith(b"unix,")

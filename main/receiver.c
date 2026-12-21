@@ -73,6 +73,9 @@ static void start_pps(void)
         ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
         return;
     }
+    // With no sub-window information model the alignment instant as uniform.
+    // This shared uncertainty cannot be averaged away with more PPS edges.
+    receiver.alignment_variance = (after - before) * (after - before) / 12.;
     aligned = true;
     origin = (before + after) / 2 - count / per_us;
     ESP_LOGI("pps", "capture %" PRIu32 " Hz, alignment window %" PRId64 " us", hz, after - before);

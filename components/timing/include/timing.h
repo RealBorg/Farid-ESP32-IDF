@@ -14,37 +14,41 @@ typedef struct {
     source_t source;
     bool calibrated, holdover;
     int64_t pps_tick, reference_utc, nmea_residual;
-    uint32_t hold_error, nmea_error;
+    uint32_t hold_error, nmea_error, serial_rate_sigma, oscillator_rate_sigma;
+    double walk;
     int32_t nmea_bias;
-    bool nmea_ready;
+    bool nmea_ready, serial_rate;
 } mapping_t;
+// Two-state clock in us and ppm with phase/rate cross-covariance.
 typedef struct {
-    double value, variance;
-} filter_t;
+    double phase, rate, xx, xy, yy;
+    int64_t tick, origin;
+} clock_fit_t;
+typedef struct {
+    int64_t samples[SERIAL_SAMPLES];
+    unsigned count, next;
+} series_t;
+// Successive, adjacent PPS intervals on a dyadic time grid.
 typedef struct {
     int64_t tick, offset;
-    double noise;
-} sample_t;
+    double slope, span, sum, weight, jitter;
+    unsigned count;
+} stability_t;
 typedef struct {
     mapping_t map;
-    // Last discipline point. Observing a sentence must not restart holdover.
-    mapping_t anchor;
-    filter_t pps_rate;
-    int64_t serial[SERIAL_SAMPLES], serial_tick;
-    unsigned serial_count, serial_index;
+    clock_fit_t pps, serial, live;
+    stability_t scales[16];
+    unsigned consecutive;
+    double initial_ppm, walk, alignment_variance;
+    series_t latency, jitter, offsets;
+    int64_t serial_tick, prev_offset, prev_delta;
     source_t serial_mode;
-    bool bias_ready;
-    int bias_error;
-    filter_t phase, rate, delay;
-    sample_t last[2], window;
+    double bias_variance, delay_sigma;
+    double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
     int64_t date, date_tick, gga_tick, gga_edge;
     int tod, frac, wire, bias, baud, calibration;
     bool fixed;
-    double delay_noise;
-    int candidates[5], run;
-    int64_t candidate_tick;
-    double threshold;
 } receiver_t;
 int64_t capture_us(int64_t origin, uint32_t per_us, uint32_t count, int64_t now);
 int64_t utc_at(mapping_t m, int64_t tick);

@@ -1,5 +1,6 @@
 #include "timing.h"
 #include <string.h>
+#include <math.h>
 
 static void u32(uint8_t *p, uint32_t v)
 {
@@ -16,8 +17,11 @@ static void stamp(uint8_t *p, int64_t us)
 // Called only for a fresh clock. Round up to the NTP 16.16 wire format.
 uint32_t dispersion_fixed(const mapping_t *m, int64_t tick)
 {
-    int64_t growth = m->rate_sigma_ppb > 5000 ? 3LL * m->rate_sigma_ppb : 15000;
-    int64_t dispersion = m->uncertainty + ((tick - m->tick) * growth + 999999999) / 1000000000;
+    double seconds = (tick - m->tick) / 1e6;
+    double sigma = m->rate_sigma_ppb / 1000.;
+    // Upper-bound phase/rate cross-correlation during the packet interval.
+    int64_t dispersion =
+        m->uncertainty + (int64_t)ceil(3 * seconds * sqrt(sigma * sigma + m->walk * seconds / 3));
     return (dispersion * 65536 + 999999) / SECOND;
 }
 int64_t dispersion_us(const mapping_t *m, int64_t tick)
