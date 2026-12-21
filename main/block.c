@@ -1,7 +1,6 @@
 #include "block.h"
 #include "policy.h"
 #include "timing.h"
-#include <ctype.h>
 #include <stdio.h>
 
 static double value(const char *s)
@@ -107,8 +106,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     const char *star = memchr(line + 7, '*', length - 7);
     if (!star) return;
     char key[6] = {0}, fields[251];
-    for (int j = 0; j < 5; j++)
-        key[j] = toupper((unsigned char)line[j+1]);
+    memcpy(key, line + 1, 5);
     const char *f[32] = {key, fields};
     unsigned n = 2;
     char *p = fields;
