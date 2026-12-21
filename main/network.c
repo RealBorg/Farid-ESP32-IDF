@@ -51,10 +51,15 @@ static void serve(void *arg)
 }
 static esp_err_t status(httpd_req_t *req)
 {
-    static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
     mapping_t m = snapshot();
     int64_t now = esp_timer_get_time();
-    char body[832], epoch[32] = "null", dispersion[32] = "null";
+    char body[1100], epoch[32] = "null", dispersion[32] = "null";
+    char estimate[180] = "";
+    if (m.nmea_ready)
+        snprintf(estimate, sizeof estimate,
+                 ",\"nmea_residual_us\":%" PRId64 ",\"nmea_bias_us\":%" PRId32
+                 ",\"nmea_error_us\":%" PRIu32,
+                 m.nmea_residual, m.nmea_bias, m.nmea_error);
     if (fresh(m, now))
         snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
     if (m.source)
@@ -69,12 +74,13 @@ static esp_err_t status(httpd_req_t *req)
         "\"last_step_tick_us\":%" PRId64 ",\"sample_tick_us\":%" PRId64 ","
         "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
         "\"precision\":%d,\"dispersion_us\":%s,\"phase_sigma_us\":%" PRIu32
-        ",\"frequency_sigma_ppb\":%" PRIu32 "}",
-        m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : names[m.source],
-        fresh(m, now) ? "true" : "false", epoch, m.source ? now - m.tick : INT64_C(-1), m.ppb,
-        m.uncertainty, m.pairs, m.baud, m.wire, m.calibrated ? "true" : "false", m.latency,
-        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, NTP_PRECISION,
-        dispersion, m.phase_sigma, m.rate_sigma_ppb);
+        ",\"frequency_sigma_ppb\":%" PRIu32 ",\"pps_age_us\":%" PRId64 ",\"hold_error_us\":%" PRIu32
+        "%s}",
+        clock_source(m, now), fresh(m, now) ? "true" : "false", epoch,
+        m.source ? now - m.tick : INT64_C(-1), m.ppb, m.uncertainty, m.pairs, m.baud, m.wire,
+        m.calibrated ? "true" : "false", m.latency, m.revision, m.raw, m.step, m.step_tick, m.tick,
+        m.nmea_sigma, m.pps_sigma, NTP_PRECISION, dispersion, m.phase_sigma, m.rate_sigma_ppb,
+        m.pps_tick ? now - m.pps_tick : INT64_C(-1), m.hold_error, estimate);
     if (n < 0 || (size_t)n >= sizeof body)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");

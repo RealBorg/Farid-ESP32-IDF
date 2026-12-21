@@ -43,8 +43,8 @@ bool reply(history_t *h, uint32_t ip, const uint8_t *q, size_t len, mapping_t m,
     out[2] = 4;
     out[3] = (uint8_t)NTP_PRECISION;
     u32(out + 8, dispersion_fixed(&m, tick));
-    memcpy(out + 12, m.source == PPS ? "PPS" : "GPS ", 4);
-    stamp(out + 16, m.utc);
+    memcpy(out + 12, m.holdover ? "HOLD" : m.source == PPS ? "PPS" : "GPS ", 4);
+    stamp(out + 16, m.reference_utc ? m.reference_utc : m.utc);
     *x = (exchange_t){.rx = utc_at(m, tick), .v4 = v == 4};
     if (x->v4)
         for (int i = 0; i < CLIENTS; i++) {

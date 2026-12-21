@@ -46,6 +46,9 @@ for page in pages + ["gnss"]:
     if page in ("time_stat", "gnss", "nav_stat"):
         assert not {"uart_bytes", "valid_nmea"}.intersection(data)
     if page == "time_stat":
+        assert data["pps_age_us"] >= -1 and data["hold_error_us"] >= 0
+        if "nmea_error_us" in data:
+            assert "nmea_residual_us" in data and "nmea_bias_us" in data
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 assert fetch("nav_track.csv").startswith(b"unix,")
 print("HTTP pages passed")

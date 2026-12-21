@@ -1,6 +1,7 @@
 #include "timing.h"
 #include <assert.h>
 #include <stdlib.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -95,6 +96,110 @@ static void discontinuity(void)
     assert(utc_at(r.map, 3 * SECOND) == start + 2 * SECOND);
 }
 
+static void holdover(void)
+{
+    receiver_t r = {.bias = 45000};
+    const int64_t epoch = 1797766271LL * SECOND;
+    // A cold NMEA-only estimate may be quite wrong. A validated PPS pair
+    // must establish phase immediately and not inherit that rate estimate.
+    for (int i = 1; i <= 180; i++)
+        discipline(&r, epoch + i * SECOND + 14000 + 45 * i, i * SECOND, SIGNAL);
+    assert(r.map.ppb > 10000);
+    for (int i = 181; i <= 900; i++) {
+        discipline(&r, epoch + i * SECOND + 12 * i, i * SECOND, PPS);
+        if (i == 181)
+            assert(r.map.utc == epoch + i * SECOND + 12 * i && !r.map.ppb);
+    }
+    mapping_t locked = r.map;
+    assert(abs(locked.ppb - 12000) < 100);
+    assert(locked.rate_sigma_ppb < 500);
+    uint8_t q[48] = {35}, out[48], first[48];
+    history_t history = {0};
+    exchange_t x;
+    assert(reply(&history, 1, q, 48, locked, locked.tick, first, &x));
+    int64_t tick = 0;
+    int previous = 0, handoff = 0;
+    for (int i = 1; i <= 10800; i++) {
+        tick = locked.tick + i * SECOND;
+        int64_t predicted = utc_at(locked, tick);
+        int bias = 14000 + (i == 3 || i == 500 ? 1000000 : 0);
+        // Actual oscillator shifts by 2 ppm after the first minute.
+        int drift = i > 60 ? (i - 60) * 2 : 0;
+        discipline(&r, predicted + bias + drift, tick, SIGNAL);
+        assert(r.map.revision == locked.revision);
+        if (i == 12) {
+            assert(!strcmp(clock_source(r.map, tick), "HOLDOVER"));
+            assert(r.map.nmea_ready && r.map.nmea_bias == 14000 && !r.map.nmea_residual);
+            assert(reply(&history, 1, q, 48, r.map, tick, out, &x));
+            assert(!memcmp(out + 12, "HOLD", 4) && !memcmp(out + 16, first + 16, 8));
+        }
+        if (!r.map.holdover) {
+            assert(r.map.nmea_ready && r.map.hold_error > r.map.nmea_error);
+            if (!handoff) {
+                handoff = i;
+                assert(i > 300 && i < 10800);
+                assert(llabs(r.map.utc - predicted) <= 500);
+            }
+        }
+        if (!handoff) {
+            assert(r.map.utc == predicted && r.map.ppb == locked.ppb);
+            assert(r.map.uncertainty >= previous);
+            previous = r.map.uncertainty;
+        }
+    }
+    assert(handoff && llabs(r.map.utc - utc_at(locked, tick) - 21480) < 500);
+    assert(r.map.ppb > locked.ppb && r.map.ppb < locked.ppb + 2500);
+    assert(fabs(r.pps_rate.value - locked.ppb / 1000.) < .001);
+    int64_t correct = epoch + tick + SECOND;
+    discipline(&r, correct, tick + SECOND, PPS);
+    assert(r.map.utc == correct && r.map.revision == locked.revision + 1);
+    assert(!r.map.nmea_ready && !r.map.holdover && !r.map.nmea_bias);
+    assert(r.map.ppb == locked.ppb);
+}
+
+static void weak_holdover(void)
+{
+    receiver_t r = {.bias = 45000};
+    const int64_t epoch = 1797766271LL * SECOND;
+    discipline(&r, epoch, SECOND, PPS);
+    for (int i = 1; i <= 360; i++) {
+        int64_t t = (i + 1) * SECOND;
+        discipline(&r, epoch + i * SECOND + 20000, t, SIGNAL);
+        if (i < 300) {
+            assert(r.map.holdover && r.map.utc == epoch + i * SECOND);
+            if (i == 290)
+                assert(r.map.nmea_error < r.map.hold_error);
+        }
+    }
+    assert(!r.map.holdover);
+    for (int i = 361; i <= 400; i++)
+        discipline(&r, epoch + i * SECOND + SECOND, (i + 1) * SECOND, SIGNAL);
+    assert(r.map.holdover && r.map.revision == 1);
+    assert(r.map.nmea_residual > 900000);
+    discipline(&r, epoch + 401 * SECOND, 402 * SECOND, COARSE);
+    assert(!r.map.nmea_ready && !fresh(r.map, r.map.tick));
+    discipline(&r, epoch + 500 * SECOND, 501 * SECOND, FIX);
+    assert(!r.map.nmea_ready && r.map.holdover);
+}
+
+static void noisy_fallback(void)
+{
+    receiver_t r = {.bias = 45000};
+    const int64_t epoch = 1797766271LL * SECOND;
+    discipline(&r, epoch, SECOND, PPS);
+    // A long gap alone cannot justify an observation. A nine-point window
+    // with 20 ms dispersion must lose to this clock even after five minutes.
+    for (int i = 1; i <= 360; i++) {
+        int64_t t = (i + 1) * SECOND;
+        discipline(&r, epoch + i * SECOND + (i % 3 - 1) * 20000, t, SIGNAL);
+        assert(r.map.holdover && r.map.utc == epoch + i * SECOND);
+    }
+    assert(r.map.nmea_error > r.map.hold_error && r.map.nmea_ready);
+    assert(!fresh(r.map, r.map.tick + 3 * SECOND));
+    assert(!strcmp(clock_source(r.map, r.map.tick), "HOLDOVER"));
+    discipline(&r, epoch + 361 * SECOND, 362 * SECOND, FIX);
+    assert(!r.map.nmea_ready && r.map.holdover);
+}
 static void packets(void)
 {
     history_t h = {0};
@@ -145,6 +250,9 @@ int main(void)
     lock();
     filter();
     discontinuity();
+    holdover();
+    weak_holdover();
+    noisy_fallback();
     packets();
     puts("FARID timing tests passed");
 }

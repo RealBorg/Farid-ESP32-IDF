@@ -208,12 +208,16 @@ curl http://192.168.1.106/time_stat.json
 | 2 | NMEA SAT | A positive GSV signal was seen within 15 s, no fix required |
 | 3 | GNSS FIX | GGA reports fix quality 1–5 |
 | 4 | PPS | Three consecutive plausible GGA and hardware pulse pairs |
-| — | HOLDOVER | More than two seconds since the last clock observation |
+| — | HOLDOVER | Coasting since PPS, or no matched timing observation for over two seconds |
 
-Only fresh observations from states 2–4 get an NTP response. The compact
+NTP still requires a matched observation within two seconds and a fix or
+recent satellite signal. During active holdover the NTP reference ID is
+`HOLD` (484F4C44 in measurements.log), the reference timestamp stays at
+the last discipline point and service stops at 100 ms of predicted holdover
+error. The local clock keeps running without a signal. The compact
 JSON is specific to this firmware. UTC is Unix microseconds, while
 `sample_tick_us` and `last_step_tick_us` are monotonic microseconds since
-boot. `phase_resets` includes acquisition. A subsequent jump over 250 ms
+boot. `phase_resets` includes acquisition. A validated PPS acquisition or a startup NMEA jump over 250 ms
 records its signed `last_step_us` and invalidates interleaved history.
 `pps_pairs` describes the last sample. The per-source sigma fields
 estimate measurement noise and read zero before the first sample.
@@ -246,8 +250,7 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
   incorrect pulse association remain possible sources of bias.
 - Separate scalar filters track phase, frequency and additional receiver
   latency. NMEA and PPS observation noise start at 1 and 3 ms respectively.
-  The initial 45 ms NMEA bias allowance is configurable. Calibration learned
-  from PPS ages during holdover. Every 15 minutes the main task can save a
+  The initial 45 ms NMEA bias allowance is configurable. Every 15 minutes the main task can save a
   changed estimate to `farid_state` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
@@ -257,6 +260,46 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
   timestamps are software estimates. The precision exponent is a provisional
   -15. Neither the uncertainty estimate nor hardware capture establishes
   measured UTC accuracy. Leap-second announcements and NTS are unsupported.
+
+## PPS loss and recovery
+
+NMEA initializes the calendar and whole second after boot. Before the
+first PPS lock, the existing NMEA filter can discipline phase and frequency.
+Three consecutive matched pulses establish PPS phase immediately and
+invalidate old interleaved timestamps. Only the PPS rate filter (including
+a matching restored checkpoint) seeds the new lock.
+
+After PPS loss, predict from the last discipline point without rounding
+away fractional rate corrections each second. The projected error in µs is
+`previous_error + 3*t*sqrt(rate_variance + q*t/3)` with seconds, ppm and a
+frequency random walk of q = 0.0004 ppm²/s. This model and the following
+thresholds are engineering estimates awaiting validation on hardware.
+
+- Keep observing wire- and latency-corrected GGA with a rolling median of
+  nine frequency-adjusted samples. Reset the window on gaps over 2.5 s or
+  changes between fix, signal only and no signal.
+- During the first 30 s, learn a temporary change in GGA delay when both
+  predicted error and robust scatter are below 5 ms. Freeze it for that
+  mode so later drift cannot be mistaken for receiver latency. The error
+  budget includes the calibration error, a 15 ms systematic allowance,
+  three robust sigmas (1.4826 × median absolute deviation), and rate error
+  across the window. Without an early estimate, reserve at least the
+  configured NMEA bias allowance or 15 ms, whichever is greater.
+- Wait at least 300 s after PPS loss. Use NMEA only when its estimated
+  error is lower than coasting, its latest sample agrees with the window,
+  and the corrected residual is within 250 ms. Limit phase adjustments
+  to 500 µs per observation. Serial rate correction requires a further
+  window of at least 300 s with lower slope variance than the oscillator.
+  It cannot overwrite the PPS checkpoint. With no signal, coast only.
+
+In `/time_stat.json`, `pps_age_us` is -1 until lock. `hold_error_us` is the
+predicted error before the latest steering decision (zero outside fallback).
+Once the filter fills, compare it with `nmea_error_us`. `nmea_bias_us` is the
+temporary amount subtracted from the serial estimate, and `nmea_residual_us`
+is the remaining signed serial minus predicted time before correction.
+For a bench test, log these fields once per second through PPS loss and
+return. Check the first reacquired `last_step_us` against the previous
+`uncertainty_us`. No home coordinates or network changes are required.
 
 ## Host regression tests
 

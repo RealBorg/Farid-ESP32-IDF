@@ -57,12 +57,11 @@ cJSON *page_data(int page, daily_t cache[2])
     activity_t activity;
     mapping_t m = receiver_status(&activity);
     int64_t now = esp_timer_get_time();
-    static const char *sources[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
     position_t p;
     switch (page) {
     case TIME_PAGE:
     case DETAIL: {
-        STR("source", m.source && now - m.tick > 2 * SECOND ? "HOLDOVER" : sources[m.source]);
+        STR("source", clock_source(m, now));
         if (m.source) {
             int64_t us = utc_at(m, now);
             time_t sec = us / SECOND;
@@ -89,7 +88,7 @@ cJSON *page_data(int page, daily_t cache[2])
             NUM("frequency_ppb", m.ppb);
             if (m.wire) {
                 NUM("wire_us", m.wire);
-                NUM("latency_us", m.wire + m.latency + settings.calibration);
+                NUM("latency_us", m.wire + m.latency - m.nmea_bias + settings.calibration);
             }
         }
         break;
