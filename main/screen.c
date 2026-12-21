@@ -84,7 +84,8 @@ static void table(screen_t *v, cJSON *a, bool sky, unsigned cycle)
     int y = 1;
     for (cJSON *item = cJSON_GetArrayItem(a, first); item && y < 7; item = item->next, y++) {
         if (sky) {
-            snprintf(v->rows[y], 26, "%-8.8s %4.0f %4.0f %4.0f", text(item, "id"),
+            snprintf(v->rows[y], 26, "%-8.8s%c%4.0f %4.0f %4.0f", text(item, "id"),
+                     cJSON_IsTrue(cJSON_GetObjectItem(item, "used")) ? '*' : ' ',
                      number(item, "azimuth"), number(item, "elevation"), number(item, "snr"));
         } else {
             unsigned minute = (unsigned)(number(item, "utc") / 60) % 1440;
@@ -117,7 +118,7 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
     case TIME_PAGE: {
         const char *iso = text(o, "iso8601");
         snprintf(v->right, sizeof v->right, "%s%s", text(o, "source"),
-                 cJSON_IsTrue(cJSON_GetObjectItem(o, "ntp_available")) ? " SYNC" : "");
+                 cJSON_IsTrue(cJSON_GetObjectItem(o, "synchronized")) ? " SYNC" : "");
         if (strlen(iso) < 19) {
             unavailable(v);
             return;
@@ -186,7 +187,10 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
             strcat(v->rows[y], tags[i]);
         }
         y++;
-        LINE(y, "Precision: %.0f", number(o, "precision"));
+        if (cJSON_GetObjectItem(o, "reference_id"))
+            LINE(y, "Precision: %.0f  %.4s", number(o, "precision"), text(o, "reference_id"));
+        else
+            LINE(y, "Precision: %.0f", number(o, "precision"));
         if (isfinite(number(o, "dispersion_us")))
             LINE(y + 1, "Dispersion: %.0fus", number(o, "dispersion_us"));
         else

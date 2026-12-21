@@ -18,7 +18,7 @@ static void clock_test(void)
 {
     screen_t v = sample(
         TIME_PAGE,
-        "{\"iso8601\":\"2026-12-20T12:34:56Z\",\"source\":\"PPS\",\"ntp_available\":true}", 0);
+        "{\"iso8601\":\"2026-12-20T12:34:56Z\",\"source\":\"PPS\",\"synchronized\":true}", 0);
     assert(!strcmp(v.right, "PPS SYNC") && !strcmp(v.date, "2026-12-20") &&
            !strcmp(v.time, "12:34:56"));
     uint8_t first[1024] = {0};
@@ -121,8 +121,8 @@ int main(void)
         cJSON_Delete(o);
     }
     screen_t sky = sample(
-        SKY, "{\"satellites\":[{\"id\":\"GP07\",\"elevation\":32,\"azimuth\":185,\"snr\":41}]}", 0);
-    assert(!strcmp(sky.rows[1], "GP07      185   32   41"));
+        SKY, "{\"satellites\":[{\"id\":\"GP07\",\"used\":true,\"elevation\":32,\"azimuth\":185,\"snr\":41}]}", 0);
+    assert(!strcmp(sky.rows[1], "GP07    * 185   32   41"));
     const char *waypoints =
         "{\"recent\":[{\"utc\":3600,\"latitude\":48.2,\"longitude\":16.4,\"altitude_m\":170}]}";
     screen_t a = sample(TRACK, waypoints, 0), b = sample(TRACK, waypoints, 99);

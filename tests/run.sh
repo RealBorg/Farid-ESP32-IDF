@@ -13,4 +13,7 @@ if [ -n "${IDF_PATH:-}" ]; then
     cc -std=c11 -O2 -Wall -Wextra -Werror -Imain -I"$json" \
       -D_POSIX_C_SOURCE=200809L tests/screen.c main/screen.c main/astro.c "$json/cJSON.c" -lm -o "$tmp/screen"
     "$tmp/screen"
+    cc -std=c11 -O2 -Wall -Wextra -Werror -Imain -Icomponents/timing/include -I"$json" \
+      tests/block.c main/block.c components/timing/*.c "$json/cJSON.c" -lm -o "$tmp/block"
+    "$tmp/block"
 fi

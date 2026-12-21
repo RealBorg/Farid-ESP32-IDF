@@ -10,6 +10,8 @@
 void app_main(void)
 {
     ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
+    measure_precision(esp_timer_get_time);
+    ESP_LOGI("ntp", "Measured clock precision 2^%d seconds", ntp_precision);
     load_settings();
     battery_sample();
     stream_init();

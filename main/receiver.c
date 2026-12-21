@@ -1,4 +1,9 @@
 #include "controls.h"
+#include "block.h"
+#include "driver/uart_vfs.h"
+#include <fcntl.h>
+#include <sys/select.h>
+#include <unistd.h>
 #include "farid.h"
 #include "driver/gpio.h"
 #include "driver/mcpwm_cap.h"
@@ -138,6 +143,16 @@ static bool acquire(void)
     return true;
 }
 
+static block_t pending;
+static void finish_block(void)
+{
+    if (!pending.nav.tick)
+        return;
+    block_finish(&pending);
+    publish_block(&pending);
+    pending.nav.tick = 0;
+}
+
 static void uart_task(void *arg)
 {
     uint8_t bytes[512];
@@ -145,16 +160,27 @@ static void uart_task(void *arg)
     size_t used = 0;
     int64_t logged = 0;
     bool ready = false;
+#if !CONFIG_ESP_CONSOLE_UART
+    uart_vfs_dev_register();
+#endif
+    uart_vfs_dev_use_driver(UART_NUM_1);
+    int fd = open("/dev/uart/1", O_RDONLY | O_NONBLOCK);
+    ESP_ERROR_CHECK(fd >= 0 && fd < FD_SETSIZE ? ESP_OK : ESP_FAIL);
     tune(settings.baud);
     int64_t deadline = esp_timer_get_time() + 3500000;
     for (;;) {
-        int n = uart_read_bytes(UART_NUM_1, bytes, 1, pdMS_TO_TICKS(20));
-        if (n > 0) {
-            int more = uart_read_bytes(UART_NUM_1, bytes + 1, sizeof(bytes) - 1, 0);
-            if (more > 0)
-                n += more;
-        }
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(fd, &reads);
+        struct timeval timeout = {.tv_usec = 20000};
+        int selected = select(fd + 1, &reads, NULL, NULL, &timeout);
+        // Read raw bytes via the driver to preserve CRLF for wire timing.
+        if (selected < 0)
+            vTaskDelay(1);
+        int n = selected != 0 ? uart_read_bytes(UART_NUM_1, bytes, sizeof bytes, 0) : 0;
         int64_t now = esp_timer_get_time();
+        if (pending.nav.tick && now - pending.end > 1500000)
+            finish_block();
         if (!ready && now >= deadline) {
             tune(next_baud(settings.baud, receiver.baud));
             deadline = now + 3500000;
@@ -171,7 +197,7 @@ static void uart_task(void *arg)
             line[used++] = bytes[i];
             if (bytes[i] != '\n')
                 continue;
-            int64_t tick = now - (n - i - 1) * 10000000LL / receiver.baud;
+            int64_t tick = now - wire_us(n - i - 1, receiver.baud);
             if (!valid_nmea(line, used) || (line[1] != 'G' && line[1] != 'B')) {
                 used = 0;
                 continue;
@@ -182,6 +208,9 @@ static void uart_task(void *arg)
                 used = 0;
                 break;
             }
+            if (!memcmp(line, "$GNGGA,", 7))
+                finish_block();
+            block_add(&pending, line, used, tick, receiver.baud);
             bool changed = sentence(&receiver, line, used, tick);
             portENTER_CRITICAL(&guard);
             if (changed)
@@ -189,6 +218,8 @@ static void uart_task(void *arg)
             activity = (activity_t){tick, receiver.signal, receiver.fixed ? receiver.gga_tick : 0};
             portEXIT_CRITICAL(&guard);
             incoming(line, used, tick);
+            if (pending.complete)
+                finish_block();
             used = 0;
         }
         if (now - logged >= 10 * SECOND) {
@@ -223,7 +254,7 @@ void receiver_start(void)
     if (settings.pps)
         start_pps();
 
-    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 6144, NULL, 18, NULL, 1) == pdPASS
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 8192, NULL, 18, NULL, 1) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);
 }

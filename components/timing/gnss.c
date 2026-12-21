@@ -44,9 +44,11 @@ static void pair_time(receiver_t *r)
         llabs(r->date_tick - r->gga_tick) > 2500000)
         return;
     int64_t tick = r->gga_tick;
-    if (tick <= r->map.tick)
+    // RMC and ZDA can both match a coasting block with an unchanged anchor.
+    if (tick <= r->processed_tick)
         return;
-    bool signal = r->signal && llabs(tick - r->signal) <= 15 * SECOND;
+    r->processed_tick = tick;
+    bool signal = r->signal >= tick && r->signal - tick <= 2500000;
     source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
     int64_t utc = r->date * SECOND + r->frac + r->wire + llround(r->delay) + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
@@ -70,6 +72,17 @@ static void pair_time(receiver_t *r)
         }
     } else
         r->map.pairs = 0;
+    r->map.satellite = signal;
+    // Once referenced, coast through blocks without satellite evidence.
+    // A plausible PPS pair still takes precedence.
+    if (src != PPS && !signal) {
+        if (!r->map.pps_tick && r->map.source) {
+            // Keep the original anchor. Packet dispersion grows from its age.
+            r->map.holdover = true;
+            return;
+        }
+        src = COARSE;
+    }
     discipline(r, utc, tick, src);
 }
 static int hexval(char c)
@@ -148,11 +161,12 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
     if (!strcmp(buf, "$GNGGA") && count >= 9) {
         if (strlen(fields[6]) != 1 || digits(fields[6], 1) < 0)
             return false;
+        r->signal = 0; // GSV belongs to this GGA..TXT block only.
         r->tod = tod;
         r->frac = frac;
         r->fixed = fields[6][0] >= '1' && fields[6][0] <= '5';
         r->gga_tick = tick;
-        r->wire = (int)(len * 10000000ULL / (r->baud ? r->baud : 9600));
+        r->wire = wire_us(len, r->baud ? r->baud : 9600);
         r->gga_edge = !r->previous ? 0 : tick < r->edge ? r->previous : r->edge;
     } else {
         int64_t day = 0;

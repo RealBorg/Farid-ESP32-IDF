@@ -1,4 +1,4 @@
-#include "policy.h"
+#include "block.h"
 #include "farid.h"
 #include "pages.h"
 #include "esp_timer.h"
@@ -17,11 +17,6 @@ typedef struct {
     char line[251];
 } record_t;
 typedef struct {
-    char id[9];
-    int el, az, snr;
-    int64_t tick;
-} satellite_t;
-typedef struct {
     int64_t sec;
     double lat, lon, alt;
 } point_t;
@@ -29,10 +24,8 @@ typedef struct {
 #define TRACK_INTERVAL 60
 static point_t track[TRACK_SIZE];
 static unsigned points;
-static satellite_t sky[80];
-static position_t nav, last_fix;
-static double vdop;
-static int64_t dop_tick;
+static block_t latest;
+static position_t last_fix;
 static SemaphoreHandle_t lock;
 static QueueHandle_t queue;
 static atomic_bool enabled;
@@ -48,70 +41,29 @@ void incoming(const char *line, size_t len, int64_t tick)
         atomic_fetch_add(&drops, 1);
 }
 
-static void parse(record_t *r)
+void read_block(block_t *b)
 {
-    char *f[32], *cursor = r->line;
-    int n = 0;
-    *strchr(cursor, '*') = 0;
-    while (n < 32 && (f[n] = strsep(&cursor, ",")))
-        n++;
-    char *type = r->line + 3;
-    if (n >= 10 && !strcmp(type, "GGA")) {
-        nav.tick = r->tick;
-        nav.quality = *f[6] && !f[6][1] ? f[6][0] - '0' : 0;
-        nav.sats = atoi(f[7]);
-        nav.hdop = atof(f[8]);
-        nav.alt = atof(f[9]);
-        nav.lat = nmea_degrees(f[2], f[3], true);
-        nav.lon = nmea_degrees(f[4], f[5], false);
-        if (!*f[2] || !*f[4] || !isfinite(nav.lat) || !isfinite(nav.lon) || !isfinite(nav.alt) ||
-            fabs(nav.lat) > 90 || fabs(nav.lon) > 180 || nav.quality < 1 || nav.quality > 5)
-            nav.quality = 0;
-        if (nav.quality)
-            last_fix = nav;
-    } else if (n >= 9 && !strcmp(type, "RMC") && !strcmp(f[2], "A")) {
-        nav.speed = atof(f[7]) * 1.852;
-        nav.course = atof(f[8]);
-        if (nav.quality && r->tick - nav.tick <= SECOND)
-            last_fix = nav;
-    } else if (!strcmp(type, "GSA") && n >= 18 && !strcmp(f[2], "3")) {
-        char *end;
-        double value = strtod(f[17], &end);
-        if (!*end && value > 0 && isfinite(value)) {
-            vdop = value;
-            dop_tick = r->tick;
-        }
-    } else if (!strcmp(type, "GSV")) {
-        for (int i = 4; i + 3 < n; i += 4) {
-            if (!*f[i])
-                continue;
-            char id[9];
-            snprintf(id, sizeof id, "%.2s%.5s", f[0] + 1, f[i]);
-            satellite_t *slot = sky;
-            for (int j = 0; j < 80; j++) {
-                if (!strcmp(sky[j].id, id)) {
-                    slot = sky + j;
-                    break;
-                }
-                if (sky[j].tick < slot->tick)
-                    slot = sky + j;
-            }
-            strcpy(slot->id, id);
-            slot->el = atoi(f[i + 1]);
-            slot->az = atoi(f[i + 2]);
-            slot->snr = atoi(f[i + 3]);
-            slot->tick = r->tick;
-        }
-    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *b = latest;
+    xSemaphoreGive(lock);
+}
 
+void publish_block(const block_t *b)
+{
     mapping_t m = snapshot();
+    position_t nav = b->nav;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    latest = *b;
+    if (nav.quality)
+        last_fix = nav;
     if (nav.quality && m.source >= FIX && m.tick == nav.tick) {
         int64_t sec = m.utc / SECOND;
-        if (!points || sec - track[(points - 1) % TRACK_SIZE].sec >= TRACK_INTERVAL) {
+        if (!points || sec - track[(points - 1) % TRACK_SIZE].sec >= TRACK_INTERVAL)
             track[points++ % TRACK_SIZE] = (point_t){sec, nav.lat, nav.lon, nav.alt};
-        }
     }
+    xSemaphoreGive(lock);
 }
+
 static void disconnect_peer(int *fd)
 {
     close(*fd);
@@ -160,11 +112,6 @@ static void worker(void *arg)
                 (got && send(fd, r.line, strlen(r.line), MSG_DONTWAIT) != (int)strlen(r.line)))
                 disconnect_peer(&clients[i]);
         }
-        if (got) {
-            xSemaphoreTake(lock, portMAX_DELAY);
-            parse(&r);
-            xSemaphoreGive(lock);
-        }
     }
 }
 void stream_init(void)
@@ -172,7 +119,7 @@ void stream_init(void)
     lock = xSemaphoreCreateMutex();
     queue = xQueueCreate(32, sizeof(record_t));
     ESP_ERROR_CHECK(lock && queue &&
-                            xTaskCreate(worker, "navigation", 5120, NULL, 5, NULL) == pdPASS
+                            xTaskCreate(worker, "nmea_tcp", 5120, NULL, 5, NULL) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);
 }
@@ -185,15 +132,23 @@ void navigation(int page, cJSON *o, position_t *pos)
 {
     int64_t now = esp_timer_get_time();
     xSemaphoreTake(lock, portMAX_DELAY);
+    position_t nav = latest.nav;
     bool live = nav.quality && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
-    double vertical = live && dop_tick && now - dop_tick <= 3 * SECOND ? vdop : NAN;
+    double vertical = live ? latest.vdop : NAN;
+    // GNSS is HTTP-only. Serialize the copy after releasing the receiver lock.
+    static block_t http_block;
+    if (page == GNSS)
+        http_block = latest;
+    satellite_t sky[80];
+    unsigned count = now - latest.end <= 3 * SECOND ? latest.count : 0;
+    memcpy(sky, latest.sky, count * sizeof *sky);
+    if (page != TRACK)
+        xSemaphoreGive(lock);
     cJSON *rows = page == SKY ? cJSON_AddArrayToObject(o, "satellites") : NULL;
-    for (int i = 0; i < 80; i++) {
+    for (unsigned i = 0; i < count; i++) {
         satellite_t s = sky[i];
-        if (!s.tick || now - s.tick > 15 * SECOND)
-            continue;
         visible++;
         signals += s.snr > 0;
         if (!rows)
@@ -203,6 +158,7 @@ void navigation(int page, cJSON *o, position_t *pos)
         cJSON_AddNumberToObject(row, "elevation", s.el);
         cJSON_AddNumberToObject(row, "azimuth", s.az);
         cJSON_AddNumberToObject(row, "snr", s.snr);
+        cJSON_AddBoolToObject(row, "used", s.used);
         cJSON_AddItemToArray(rows, row);
     }
     if (page == TRACK) {
@@ -221,7 +177,10 @@ void navigation(int page, cJSON *o, position_t *pos)
             cJSON_AddItemToArray(recent, row);
         }
     }
-    xSemaphoreGive(lock);
+    if (page == TRACK)
+        xSemaphoreGive(lock);
+    if (page == GNSS)
+        block_json(&http_block, o);
     if ((page >= NAV && page <= TRACK) || page == GNSS) {
         if (pos->quality)
             cJSON_AddNumberToObject(o, "position_age_s", (now - pos->tick) / SECOND);
@@ -271,7 +230,7 @@ esp_err_t track_csv(httpd_req_t *req)
 bool current_position(position_t *out)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    *out = nav;
+    *out = latest.nav;
     xSemaphoreGive(lock);
     return out->quality && esp_timer_get_time() - out->tick <= 3 * SECOND;
 }

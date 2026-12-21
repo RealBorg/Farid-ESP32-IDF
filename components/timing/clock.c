@@ -281,6 +281,9 @@ static void fallback(receiver_t *r, int64_t tick, int64_t raw, source_t src)
     int64_t slope = rate_adjustment(tick - m->pps_tick, lround(r->pps.rate * 1000));
     double noise = serial_noise(r, raw, raw - slope);
     m->nmea_sigma = bound(sqrt(noise));
+    // Prior for the serial path while the independent fit is warming up.
+    if (llabs(raw - fitted(live)) <= EPOCH_GATE)
+        m->nmea_error = bound(3 * sqrt(r->bias_variance + square(r->delay_sigma) + noise));
     if (r->offsets.count < SERIAL_SAMPLES)
         return;
     int64_t center = median(&r->offsets) + slope;
@@ -369,6 +372,7 @@ void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
             observe(&r->serial, tick, raw, noise, 0, r->initial_ppm, square(RATE_LIMIT / 3));
             r->live = r->serial;
             r->live.xx += r->bias_variance;
+            m->nmea_error = bound(3 * sqrt(r->bias_variance + noise));
         }
     }
     m->utc = tick + fitted(&r->live);

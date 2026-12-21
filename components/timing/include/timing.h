@@ -12,7 +12,7 @@ typedef struct {
     int32_t ppb, uncertainty, wire, latency;
     uint32_t baud, revision, pairs, nmea_sigma, pps_sigma, phase_sigma, rate_sigma_ppb;
     source_t source;
-    bool calibrated, holdover;
+    bool calibrated, holdover, satellite;
     int64_t pps_tick, reference_utc, nmea_residual;
     uint32_t hold_error, nmea_error, serial_rate_sigma, oscillator_rate_sigma;
     double walk;
@@ -46,7 +46,7 @@ typedef struct {
     double bias_variance, delay_sigma;
     double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
-    int64_t date, date_tick, gga_tick, gga_edge;
+    int64_t date, date_tick, gga_tick, gga_edge, processed_tick;
     int tod, frac, wire, bias, baud, calibration;
     bool fixed;
 } receiver_t;
@@ -59,7 +59,14 @@ void calibrate(receiver_t *r, int us, int64_t tick);
 void pulse(receiver_t *r, int64_t tick);
 size_t valid_nmea(const char *line, size_t len);
 bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick);
-#define NTP_PRECISION (-15)
+extern int ntp_precision;
+void measure_precision(int64_t (*read_tick)(void));
+const char *ntp_reference(const mapping_t *m, int64_t tick);
+// UART1 is configured for one start bit, eight data bits, no parity, one stop.
+static inline int64_t wire_us(size_t bytes, unsigned baud)
+{
+    return bytes * (1 + 8 + 0 + 1) * SECOND / baud;
+}
 uint32_t dispersion_fixed(const mapping_t *m, int64_t tick);
 int64_t dispersion_us(const mapping_t *m, int64_t tick);
 #define CLIENTS 16

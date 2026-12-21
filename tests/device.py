@@ -20,7 +20,9 @@ def fetch(path):
 pages = ("time time_stat sys_stat sys_log lora lora_stat nav nav_ecef "
          "nav_eci nav_stat nav_sky nav_track astro_sun astro_moon").split()
 for page in ["", *pages, "lora_send"]:
-    assert b"<nav>" in fetch(page), page
+    html = fetch(page)
+    assert b"<head>" in html and b"</head><body><nav>" in html, page
+    assert html.endswith(b"</body></html>"), page
 for page in pages:
     screen = fetch(page + "?screen")
     assert screen.count(b"\n") in (2, 8), page
@@ -45,7 +47,15 @@ for page in pages + ["gnss"]:
         assert set(data) == {"messages"}
     if page in ("time_stat", "gnss", "nav_stat"):
         assert not {"uart_bytes", "valid_nmea"}.intersection(data)
+    if page == "gnss" and "gngga" in data:
+        assert data["block_start_us"] <= data["block_end_us"]
+        assert isinstance(data.get("gngsa", []), list)
+    if page == "nav_sky":
+        signals = [s["snr"] for s in data["satellites"]]
+        assert signals == sorted(signals, reverse=True)
+        assert all(isinstance(s["used"], bool) for s in data["satellites"])
     if page == "time_stat":
+        assert data["reference_id"] in ("PPS", "NMEA", "LCL")
         assert data["pps_age_us"] >= -1 and data["hold_error_us"] >= 0
         assert data["rate_walk_ppm2_s"] >= 0
         if "nmea_error_us" in data:
@@ -63,3 +73,15 @@ with socket.create_connection((host, 2947), timeout=10) as sock:
             payload, check = line[1:].strip().split(b"*")
             assert functools.reduce(operator.xor, payload) == int(check, 16), line
 print("NMEA stream passed")
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(4)
+    for version in (3, 4):
+        request = bytes([(version << 3) | 3]) + bytes(39) + b"FARIDtest"[:8]
+        sock.sendto(request, (host, 123))
+        packet = sock.recv(512)
+        assert len(packet) == 48 and packet[24:32] == request[40:]
+        assert packet[0] & 63 == (version << 3) | 4
+        assert packet[12:16] in (b"PPS\0", b"NMEA", b"LCL\0")
+        assert packet[1] == (16 if packet[12:15] == b"LCL" else 1)
+print("NTP replies passed")

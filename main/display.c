@@ -83,6 +83,19 @@ static void render(void)
     else if (page == NAV && view.rows[0][0]) {
         draw_position(frame + 1, &view);
         row(6, view.rows[6], false);
+    } else if ((page == ECEF || page == ECI) && view.rows[0][0] == 'X') {
+        // Scale each 4x8 glyph to 6x16, keeping room for signs and units.
+        for (int i = 0; i < 3; i++) {
+            const char *s = view.rows[2 * i];
+            for (int j = 0; s[j] && j < 18; j++) {
+                const uint8_t *g = tiny[(unsigned char)s[j] - 32];
+                for (int x = 0; x < 6; x++)
+                    for (int y = 0; y < 16; y++)
+                        if (g[x * 4 / 6] & (1 << (y / 2)))
+                            frame[1 + (1 + 2 * i + y / 8) * 128 + j * 7 + x] |= 1 << (y % 8);
+            }
+        }
+        row(7, view.rows[6], false);
     } else
         for (int i = 0; i < 7; i++)
             row(i + 1, view.rows[i], false);
@@ -181,6 +194,6 @@ void display_start(void)
                                    .flags.enable_internal_pullup = true};
     i2c_device_config_t dev = {.device_address = 0x3c, .scl_speed_hz = 400000};
     if (i2c_new_master_bus(&cfg, &bus) || i2c_master_bus_add_device(bus, &dev, &oled) ||
-        xTaskCreate(display_task, "display", 8192, NULL, 3, NULL) != pdPASS)
+        xTaskCreate(display_task, "display", 12288, NULL, 3, NULL) != pdPASS)
         note("OLED unavailable");
 }

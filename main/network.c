@@ -62,13 +62,12 @@ static esp_err_t status(httpd_req_t *req)
                  ",\"nmea_rate_used\":%s",
                  m.nmea_residual, m.nmea_bias, m.nmea_error, m.serial_rate_sigma,
                  m.serial_rate ? "true" : "false");
-    if (fresh(m, now))
-        snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
+    snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
     if (m.source)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
     int n = snprintf(
         body, sizeof body,
-        "{\"source\":\"%s\",\"ntp_available\":%s,\"utc_us\":%s,\"age_us\":%" PRId64 ","
+        "{\"source\":\"%s\",\"reference_id\":\"%s\",\"ntp_available\":true,\"synchronized\":%s,\"utc_us\":%s,\"age_us\":%" PRId64 ","
         "\"frequency_ppb\":%" PRId32 ",\"uncertainty_us\":%" PRId32 ",\"pps_pairs\":%" PRIu32 ","
         "\"gps_baud\":%" PRIu32 ",\"wire_delay_us\":%" PRId32 ",\"latency_calibrated\":%s,"
         "\"effective_latency_us\":%" PRId32 ",\"phase_resets\":%" PRIu32
@@ -78,10 +77,12 @@ static esp_err_t status(httpd_req_t *req)
         "\"precision\":%d,\"dispersion_us\":%s,\"phase_sigma_us\":%" PRIu32
         ",\"frequency_sigma_ppb\":%" PRIu32 ",\"pps_age_us\":%" PRId64 ",\"hold_error_us\":%" PRIu32
         ",\"oscillator_rate_sigma_ppb\":%" PRIu32 ",\"rate_walk_ppm2_s\":%.6g%s}",
-        clock_source(m, now), fresh(m, now) ? "true" : "false", epoch,
+        clock_source(m, now), ntp_reference(&m, now),
+        ntp_reference(&m, now)[0] == 'L' ? "false" : "true", epoch,
         m.source ? now - m.tick : INT64_C(-1), m.ppb, m.uncertainty, m.pairs, m.baud, m.wire,
-        m.calibrated ? "true" : "false", m.latency, m.revision, m.raw, m.step, m.step_tick, m.tick,
-        m.nmea_sigma, m.pps_sigma, NTP_PRECISION, dispersion, m.phase_sigma, m.rate_sigma_ppb,
+        m.calibrated ? "true" : "false", m.wire + m.latency - m.nmea_bias + settings.calibration,
+        m.revision, m.raw, m.step, m.step_tick, m.tick,
+        m.nmea_sigma, m.pps_sigma, ntp_precision, dispersion, m.phase_sigma, m.rate_sigma_ppb,
         m.pps_tick ? now - m.pps_tick : INT64_C(-1), m.hold_error, m.oscillator_rate_sigma, m.walk,
         estimate);
     if (n < 0 || (size_t)n >= sizeof body)

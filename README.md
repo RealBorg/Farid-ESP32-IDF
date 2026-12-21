@@ -161,8 +161,22 @@ longitude in large type. ECEF speed is ground speed. ECI speed includes
 Earth rotation, assuming zero vertical velocity. NAV STAT lists satellites
 in view, with positive SNR, and used in the fix, in that order. HDOP and
 VDOP are dimensionless. Missing data appears as two dashes. NAV SKY works without a fix
-and shows ID, azimuth, elevation and signal-to-noise ratio. GSV entries
-expire after 15 seconds.
+and shows ID, azimuth, elevation and signal-to-noise ratio, strongest first.
+An asterisk marks satellites listed in GSA for the corresponding constellation.
+The sky expires three seconds after the last block.
+
+UART1 runs in a dedicated task using select() and raw 8N1 driver reads.
+The task publishes a snapshot at GPTXT. A new GNGGA or 1.5 s of silence
+closes an unterminated block with `complete=false`. The start timestamp
+subtracts the full GGA wire time (10 bits per byte including CRLF) from
+sentence completion. The end timestamp records the last sentence completion.
+Both are monotonic microseconds, subject to UART buffering and scheduling.
+
+`/gnss.json` retains summary fields and adds `block_start_us`, `block_end_us`,
+`block_duration_us`, and lowercase sentence keys such as `gngga` and `gnrmc`.
+Coordinates use signed decimal degrees. Repeated GSA and GSV sentences
+are arrays under their talker-specific keys. Missing numbers are null.
+The snapshot holds 40 sentences and 80 satellites. Check `truncated` for overflow.
 
 NAV TRACK displays the six latest waypoints, newest first. The first valid
 dated fix starts a RAM track of up to 256 waypoints at 60-second intervals.
@@ -205,16 +219,28 @@ curl http://192.168.1.106/time_stat.json
 | --- | --- | --- |
 | 0 | WAIT | No matched GGA and date yet |
 | 1 | NMEA | Date and time available, no recent signal or fix |
-| 2 | NMEA SAT | A positive GSV signal was seen within 15 s, no fix required |
+| 2 | NMEA SAT | A positive GSV signal was seen in this block, no fix required |
 | 3 | GNSS FIX | GGA reports fix quality 1–5 |
 | 4 | PPS | Three consecutive plausible GGA and hardware pulse pairs |
 | — | HOLDOVER | Coasting since PPS, or no matched timing observation for over two seconds |
 
-NTP still requires a matched observation within two seconds and a fix or
-recent satellite signal. During active holdover the NTP reference ID is
-`HOLD` (484F4C44 in measurements.log), the reference timestamp stays at
-the last discipline point and service stops at 100 ms of predicted holdover
-error. The local clock keeps running without a signal. The compact
+Valid mode-3 IPv4 NTPv3/v4 requests receive replies throughout acquisition
+and outages. The estimator's internal source and the NTP reference can differ.
+Check `reference_id`, `synchronized` and `dispersion_us` on /time_stat.json.
+
+| Reference | Selection and dispersion |
+| --- | --- |
+| PPS | A locked observation within two seconds. Uses PPS phase, rate and oscillator wander. |
+| NMEA | A matched observation within two seconds with positive GSV SNR in that block. The oscillator estimate is capped by the serial path error when usable. |
+| LCL | No current reference. Oscillator uncertainty grows with time. LI=3 and stratum 16 mark the reply unsynchronized. |
+
+Before the first UTC observation the reference timestamp is zero, root
+dispersion is maximal and packet times are placeholders based on uptime.
+A positive GSV SNR is a policy heuristic, not proof of receiver time validity.
+The serial cap assumes UTC is valid and may underestimate error during slews.
+The reference timestamp tracks the last actual phase correction.
+
+The compact
 JSON is specific to this firmware. UTC is Unix microseconds, while
 `sample_tick_us` and `last_step_tick_us` are monotonic microseconds since
 boot. `phase_resets` includes acquisition. A validated PPS acquisition or a startup NMEA jump over 250 ms
@@ -234,7 +260,7 @@ Check `chronyc ntpdata 192.168.1.106` and `chronyc sourcestats -v`.
 Compare runs with and without xleave at the same polling interval. Log
 offset, dispersion, delay, source transitions and resets against an independent
 reference. Test through several capture-counter wraps, loss and reacquisition
-of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
+of PPS, and a Wi-Fi disconnect. Verify the switch to unsynchronized LCL replies when GNSS stops.
 
 ## Timing design and limitations
 
@@ -257,8 +283,9 @@ of PPS, and a Wi-Fi disconnect. Verify that NTP stops when GNSS data stops.
   uncertainty until fresh PPS calibration. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
 - NTPv3/v4 server mode uses IPv4 and a fixed 16-client Xleave history keyed
   by IP. Send completion approximates stack handoff. Wi-Fi RX and TX
-  timestamps are software estimates. The precision exponent is a provisional
-  -15. Neither the uncertainty estimate nor hardware capture establishes
+  timestamps are software estimates. Startup measures the smallest positive
+  increment across 4096 esp_timer reads and rounds its log2 seconds to the
+  nearest integer for the precision field. Neither the uncertainty estimate nor hardware capture establishes
   measured UTC accuracy. Leap-second announcements and NTS are unsupported.
 
 ## PPS loss and recovery
@@ -306,7 +333,7 @@ changes, correlated delays and bad UTC labels can exceed them.
   also accounts for oscillator wander. Changing delay can still mimic drift.
 - Compare phase and rate separately on each usable observation. Use only
   the components with smaller estimated errors at reporting precision. A
-  rate-only update retains HOLD and the last phase reference timestamp.
+  rate-only update retains holdover and the last phase reference timestamp.
   When combining estimates with unknown correlation, propagate the upper
   covariance bound. No fixed timeout or fixed fallback phase floor applies.
   Keep a 500 ppm slew limit and reject serial epoch slips over 250 ms.
@@ -337,4 +364,4 @@ The hardware drivers still require a board test.
 
 Run `python tests/configure_test.py` in the activated ESP-IDF environment for offline CSV and NVS image tests.
 
-With ESP-IDF activated, `sh tests/run.sh` also tests clock spacing, navigation views, uptime and message display.
+With ESP-IDF activated, `sh tests/run.sh` also tests NMEA blocks, clock spacing, navigation views, uptime and message display.

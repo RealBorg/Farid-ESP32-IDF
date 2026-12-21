@@ -62,6 +62,8 @@ cJSON *page_data(int page, daily_t cache[2])
     case TIME_PAGE:
     case DETAIL: {
         STR("source", clock_source(m, now));
+        STR("reference_id", ntp_reference(&m, now));
+        cJSON_AddBoolToObject(o, "synchronized", ntp_reference(&m, now)[0] != 'L');
         if (m.source) {
             int64_t us = utc_at(m, now);
             time_t sec = us / SECOND;
@@ -73,18 +75,17 @@ cJSON *page_data(int page, daily_t cache[2])
             NUM("time", sec);
             NUM("microsecond", us % SECOND);
         }
-        cJSON_AddBoolToObject(o, "ntp_available", fresh(m, now));
+        cJSON_AddBoolToObject(o, "ntp_available", atomic_load(&station) != 0);
         if (page == DETAIL) {
             NUM("baud", m.baud);
             cJSON_AddBoolToObject(o, "nmea", activity.nmea && now - activity.nmea <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "sat",
-                                  activity.signal && now - activity.signal <= 15 * SECOND);
+                                  activity.signal && now - activity.signal <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "fix", activity.fix && now - activity.fix <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "pps", m.source == PPS && fresh(m, now));
-            cJSON_AddBoolToObject(o, "ntp", fresh(m, now) && atomic_load(&station));
-            NUM("precision", NTP_PRECISION);
-            if (fresh(m, now))
-                NUM("dispersion_us", dispersion_us(&m, now));
+            cJSON_AddBoolToObject(o, "ntp", atomic_load(&station) != 0);
+            NUM("precision", ntp_precision);
+            NUM("dispersion_us", dispersion_us(&m, now));
             NUM("frequency_ppb", m.ppb);
             if (m.wire) {
                 NUM("wire_us", m.wire);
@@ -224,6 +225,8 @@ static esp_err_t face(httpd_req_t *req, int page, daily_t cache[2])
     char body[256];
     if (page == NAV && v.rows[0][0])
         httpd_resp_set_hdr(req, "X-Position", "1");
+    if ((page == ECI || page == ECEF) && v.rows[0][0] == 'X')
+        httpd_resp_set_hdr(req, "X-Vector", "1");
     if (v.time[0]) {
         static uint8_t pixels[1024]; // Only the HTTP task uses this buffer.
         memset(pixels, 0, sizeof pixels);
@@ -293,7 +296,7 @@ static esp_err_t get(httpd_req_t *req)
             return ESP_FAIL;                                                                       \
     } while (0)
     CHUNK(
-        "<!doctype html><meta charset=utf-8><meta name=viewport "
+        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport "
         "content='width=device-width,initial-scale=1'>"
         "<title>FARID</title><style>"
         "body{margin:5vh auto;padding:0 "
@@ -308,8 +311,8 @@ static esp_err_t get(httpd_req_t *req)
         "pre{margin:0;padding:.6em 1em;line-height:1.68;min-height:11.76em;font-family:inherit}"
         "pre strong{display:block;font:normal 1.8em/1.7 monospace;text-align:center}"
         "canvas{width:100%;image-rendering:pixelated;vertical-align:top}input,button{padding:.6em;"
-        "margin:.4em}</style><nav>");
-    char line[180];
+        "margin:.4em}</style></head><body><nav>");
+    char line[320];
     for (int i = 0; i < PAGES; i++) {
         snprintf(line, sizeof line, "<a href='/%s'%s>%s</a>", paths[i],
                  !form && i == page ? " aria-current=page" : "", titles[i]);
@@ -359,6 +362,9 @@ static esp_err_t get(httpd_req_t *req)
             "const r=await fetch('?screen');if(!r.ok)throw Error();"
             "const [status,...data]=(await r.text()).split('\\n');badge.textContent=status;"
             "c.hidden=!r.headers.has('X-Clock');rows.hidden=!c.hidden;"
+            "if(r.headers.has('X-Vector')){const xyz=document.createElement('strong');"
+            "xyz.style.font='1.45em/2 monospace';xyz.textContent=[data[0],data[2],data[4]].join('\\n');"
+            "rows.replaceChildren(xyz,data[6])}else "
             "if(r.headers.has('X-Position')){const "
             "big=document.createElement('strong');big.textContent=data[0]+'\\n'+data[1];rows."
             "replaceChildren(big,data[6])}else if(c.hidden){rows.textContent=data.join('\\n')}else{"
@@ -370,6 +376,7 @@ static esp_err_t get(httpd_req_t *req)
             "'Connection lost'}"
             "setTimeout(refresh,wait)}refresh()</script>");
     }
+    CHUNK("</body></html>");
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 void pages_register(httpd_handle_t http)

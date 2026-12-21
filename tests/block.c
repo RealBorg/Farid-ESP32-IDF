@@ -1,0 +1,70 @@
+#include "block.h"
+#include "timing.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static block_t b;
+static const char *sample[] = {
+    "$GNGGA,123402.000,1230.00000,N,04515.00000,E,1,08,1.2,238.4,M,45.3,M,,*45",
+    "$GNGLL,1230.00000,N,04515.00000,E,123402.000,A,A*44",
+    "$GNGSA,A,3,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1*39",
+    "$GNGSA,A,3,26,35,,,,,,,,,,,2.0,1.2,1.6,4*30",
+    "$GNGSA,A,3,88,,,,,,,,,,,,2.0,1.2,1.6,2*34",
+    "$GPGSV,3,1,10,06,28,058,,11,34,098,,12,63,070,25,13,73,063,27,0*61",
+    "$GPGSV,3,2,10,19,09,047,15,24,30,154,23,25,65,291,,28,23,311,,0*61",
+    "$GPGSV,3,3,10,29,32,214,,32,32,274,21,0*6B",
+    "$BDGSV,1,1,02,26,45,112,21,35,41,062,24,0*73",
+    "$GLGSV,2,1,06,74,33,037,24,73,36,051,,75,69,067,,69,71,070,,0*7A",
+    "$GLGSV,2,2,06,88,55,086,22,87,18,027,,0*72",
+    "$GNRMC,123402.000,A,1230.00000,N,04515.00000,E,1.28,276.42,211226,,,A,V*03",
+    "$GNVTG,276.42,T,,M,1.28,N,2.36,K,A*2A",
+    "$GNZDA,123402.000,21,12,2026,00,00*48",
+    "$GPTXT,01,01,01,ANTENNA OPEN*25"
+};
+
+int main(void)
+{
+    receiver_t r = {.baud = 115200, .bias = 45000};
+    for (unsigned i = 0; i < sizeof sample / sizeof *sample; i++) {
+        char line[256];
+        int n = snprintf(line, sizeof line, "%s\r\n", sample[i]);
+        assert(valid_nmea(line, n));
+        int64_t tick = SECOND + 7000 * i;
+        block_add(&b, line, n, tick, r.baud);
+        sentence(&r, line, n, tick);
+    }
+    block_finish(&b);
+    assert(!strcmp(ntp_reference(&r.map, b.end), "NMEA"));
+    assert(b.complete && b.count == 18 && !b.truncated);
+    assert(b.start == SECOND - (int64_t)(strlen(sample[0])+2)*10000000/115200);
+    assert(b.end == SECOND + 98000);
+    assert(!strcmp(b.sky[0].id, "GP13") && b.sky[0].snr == 27);
+    int used = 0;
+    for (unsigned i = 0; i < b.count; i++) {
+        if (i) assert(b.sky[i-1].snr >= b.sky[i].snr);
+        used += b.sky[i].used;
+    }
+    assert(used == 8);
+    cJSON *o = cJSON_CreateObject();
+    block_json(&b, o);
+    cJSON *gga = cJSON_GetObjectItem(o, "gngga");
+    assert(fabs(cJSON_GetObjectItem(gga, "latitude")->valuedouble - 12.5) < 1e-8);
+    assert(fabs(cJSON_GetObjectItem(gga, "longitude")->valuedouble - 45.25) < 1e-8);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(o, "gngsa")) == 3);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(o, "gpgsv")) == 3);
+    cJSON *gsa = cJSON_GetArrayItem(cJSON_GetObjectItem(o, "gngsa"), 1);
+    assert(cJSON_GetObjectItem(gsa, "system_id")->valueint == 4);
+    char *data = cJSON_PrintUnformatted(o);
+    cJSON *copy = cJSON_Parse(data);
+    assert(copy);
+    cJSON_Delete(copy);
+    cJSON_free(data);
+    cJSON_Delete(o);
+    const char south[] = "$GNGGA,123403.000,1230.00000,S,04515.00000,W,1,08,1.2,238.4,M,45.3,M,,*4B";
+    block_add(&b, south, strlen(south), 2*SECOND, 9600);
+    block_finish(&b);
+    assert(!b.complete && !b.count && b.nav.lat < 0 && b.nav.lon < 0);
+    puts("FARID block tests passed");
+}
