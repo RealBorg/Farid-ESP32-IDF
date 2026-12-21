@@ -174,9 +174,27 @@ Both are monotonic microseconds, subject to UART buffering and scheduling.
 
 `/gnss.json` retains summary fields and adds `block_start_us`, `block_end_us`,
 `block_duration_us`, and lowercase sentence keys such as `gngga` and `gnrmc`.
-Coordinates use signed decimal degrees. Repeated GSA and GSV sentences
-are arrays under their talker-specific keys. Missing numbers are null.
-The snapshot holds 40 sentences and 80 satellites. Check `truncated` for overflow.
+Coordinates use signed decimal degrees. Missing numbers are null.
+
+`GNGSV` merges GPS (GP), BeiDou (BD) and GLONASS (GL) into one object.
+Each satellite appears once, with its strongest reported signal. GNGSA
+system IDs 1, 4 and 2 respectively identify which satellites get `used: 1`.
+A satellite must appear in GSV to be listed. `GNGSA` reports the shared
+solution when available. If fix types differ, the first sentence with the
+highest fix type supplies the DOPs. For example, a partial response looks like
+
+```json
+{
+  "GNGSV": {
+    "GP12": {"elevation": 63, "azimuth": 70, "snr": 25, "used": 1},
+    "GL88": {"elevation": 55, "azimuth": 86, "snr": 22, "used": 1}
+  },
+  "GNGSA": {"fix": 3, "pdop": 2.0, "hdop": 1.2, "vdop": 1.6}
+}
+```
+
+The snapshot holds 80 satellite IDs and 12 other sentences. GSA and GSV
+are merged directly without using sentence slots. Check `truncated` for overflow.
 
 NAV TRACK displays the six latest waypoints, newest first. The first valid
 dated fix starts a RAM track of up to 256 waypoints at 60-second intervals.

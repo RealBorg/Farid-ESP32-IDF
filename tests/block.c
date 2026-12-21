@@ -52,10 +52,32 @@ int main(void)
     cJSON *gga = cJSON_GetObjectItem(o, "gngga");
     assert(fabs(cJSON_GetObjectItem(gga, "latitude")->valuedouble - 12.5) < 1e-8);
     assert(fabs(cJSON_GetObjectItem(gga, "longitude")->valuedouble - 45.25) < 1e-8);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItem(o, "gngsa")) == 3);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItem(o, "gpgsv")) == 3);
-    cJSON *gsa = cJSON_GetArrayItem(cJSON_GetObjectItem(o, "gngsa"), 1);
-    assert(cJSON_GetObjectItem(gsa, "system_id")->valueint == 4);
+    assert(b.lines == 6);
+    cJSON *sky = cJSON_GetObjectItemCaseSensitive(o, "GNGSV");
+    assert(cJSON_IsObject(sky) && cJSON_GetArraySize(sky) == 18);
+    assert(!cJSON_GetObjectItem(o, "gpgsv") && !cJSON_GetObjectItem(o, "bdgsv") &&
+           !cJSON_GetObjectItem(o, "glgsv"));
+    cJSON *gp = cJSON_GetObjectItemCaseSensitive(sky, "GP12");
+    cJSON *gl = cJSON_GetObjectItemCaseSensitive(sky, "GL88");
+    cJSON *bd = cJSON_GetObjectItemCaseSensitive(sky, "BD26");
+    assert(cJSON_GetObjectItem(gp, "elevation")->valueint == 63);
+    assert(cJSON_GetObjectItem(gp, "azimuth")->valueint == 70);
+    assert(cJSON_GetObjectItem(gp, "snr")->valueint == 25);
+    assert(cJSON_GetObjectItem(gl, "elevation")->valueint == 55);
+    assert(cJSON_GetObjectItem(gl, "azimuth")->valueint == 86);
+    assert(cJSON_GetObjectItem(gl, "snr")->valueint == 22);
+    assert(cJSON_GetObjectItem(gp, "used")->valueint == 1);
+    assert(cJSON_GetObjectItem(gl, "used")->valueint == 1);
+    assert(cJSON_GetObjectItem(bd, "used")->valueint == 1);
+    cJSON *weak = cJSON_GetObjectItemCaseSensitive(sky, "GP06");
+    assert(cJSON_IsNull(cJSON_GetObjectItem(weak, "snr")));
+    assert(cJSON_GetObjectItem(weak, "used")->valueint == 0);
+    cJSON *gsa = cJSON_GetObjectItemCaseSensitive(o, "GNGSA");
+    assert(cJSON_IsObject(gsa) && cJSON_GetArraySize(gsa) == 4);
+    assert(cJSON_GetObjectItem(gsa, "fix")->valueint == 3);
+    assert(cJSON_GetObjectItem(gsa, "pdop")->valuedouble == 2.0);
+    assert(cJSON_GetObjectItem(gsa, "hdop")->valuedouble == 1.2);
+    assert(cJSON_GetObjectItem(gsa, "vdop")->valuedouble == 1.6);
     char *data = cJSON_PrintUnformatted(o);
     cJSON *copy = cJSON_Parse(data);
     assert(copy);
@@ -66,5 +88,17 @@ int main(void)
     block_add(&b, south, strlen(south), 2*SECOND, 9600);
     block_finish(&b);
     assert(!b.complete && !b.count && b.nav.lat < 0 && b.nav.lon < 0);
+    // Same PRN on two systems, GSA after GSV, multiple signals on GP12.
+    const char *extra[] = {
+        "$GLGSV,1,1,01,12,30,220,18,0*00",
+        "$GPGSV,1,1,01,12,34,170,00,0*00",
+        sample[2], sample[5]
+    };
+    for (unsigned i = 0; i < 4; i++)
+        block_add(&b, extra[i], strlen(extra[i]), 2*SECOND + i, 9600);
+    block_finish(&b);
+    assert(b.count == 5);
+    assert(!strcmp(b.sky[1].id, "GP12") && b.sky[1].used && b.sky[1].snr == 25);
+    assert(!strcmp(b.sky[2].id, "GL12") && !b.sky[2].used);
     puts("FARID block tests passed");
 }

@@ -4,17 +4,6 @@
 #include <ctype.h>
 #include <stdio.h>
 
-static int system_id(const char *key)
-{
-    if (!strncmp(key, "gp", 2)) return 1;
-    if (!strncmp(key, "gl", 2)) return 2;
-    if (!strncmp(key, "ga", 2)) return 3;
-    if (!strncmp(key, "bd", 2) || !strncmp(key, "gb", 2)) return 4;
-    if (!strncmp(key, "gq", 2)) return 5;
-    if (!strncmp(key, "gi", 2)) return 6;
-    return 0;
-}
-
 static double value(const char *s)
 {
     char *end;
@@ -32,6 +21,76 @@ static unsigned unpack(const block_t *b, unsigned i, const char **f)
     return n;
 }
 
+// Normalize both the GSA list and GSV observations to the same key.
+// GSA may precede GSV. Entries without an observation are removed at publication.
+static satellite_t *satellite(block_t *b, const char *prefix, const char *prn)
+{
+    size_t digits = strspn(prn, "0123456789");
+    if (!digits || digits > 3 || prn[digits] || !atoi(prn))
+        return NULL;
+    char id[6];
+    unsigned number = (unsigned)atoi(prn);
+    snprintf(id, sizeof id, "%.2s%02u", prefix, number % 1000);
+    for (unsigned i = 0; i < b->count; i++)
+        if (!strcmp(b->sky[i].id, id))
+            return &b->sky[i];
+    if (b->count == 80) {
+        b->truncated = true;
+        return NULL;
+    }
+    satellite_t *s = &b->sky[b->count++];
+    strcpy(s->id, id);
+    return s;
+}
+
+static void solution(block_t *b, const char **f, unsigned n)
+{
+    if (n < 18 || strlen(f[2]) != 1 || *f[2] < '1' || *f[2] > '3')
+        return;
+    int fix = *f[2] - '0';
+    // The receiver normally repeats identical DOPs for every constellation.
+    if (fix > b->gsa.fix) {
+        b->gsa.fix = fix;
+        b->gsa.pdop = value(f[15]);
+        b->gsa.hdop = value(f[16]);
+        b->gsa.vdop = value(f[17]);
+    }
+    if (fix < 2 || n < 19)
+        return;
+    const char *system = f[n - 1];
+    const char *prefix = !strcmp(system, "1") ? "GP" : !strcmp(system, "2") ? "GL" :
+                         !strcmp(system, "4") ? "BD" : NULL;
+    if (!prefix)
+        return;
+    for (unsigned j = 3; j <= 14; j++) {
+        satellite_t *s = satellite(b, prefix, f[j]);
+        if (s)
+            s->used = true;
+    }
+}
+
+static int measurement(const char *field, int maximum)
+{
+    double v = value(field);
+    return v >= 0 && v <= maximum ? (int)v : -1;
+}
+
+static void observations(block_t *b, const char *prefix, const char **f, unsigned n)
+{
+    for (unsigned j = 4; j + 3 < n; j += 4) {
+        satellite_t *s = satellite(b, prefix, f[j]);
+        if (!s)
+            continue;
+        int snr = measurement(f[j+3], 99);
+        if (s->visible && snr <= s->snr)
+            continue;
+        s->visible = true;
+        s->el = measurement(f[j+1], 90);
+        s->az = measurement(f[j+2], 359);
+        s->snr = snr;
+    }
+}
+
 // The UART owner has already validated the checksum and framing.
 void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsigned baud)
 {
@@ -40,34 +99,44 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         memset(b, 0, sizeof *b);
         b->start = tick - wire_us(length, baud);
         b->nav.tick = tick;
-        b->vdop = NAN;
+        b->gsa.pdop = b->gsa.hdop = b->gsa.vdop = NAN;
     }
     if (!b->nav.tick || b->complete) return;
     b->end = tick;
     b->complete = !memcmp(line, "$GPTXT,", 7);
-    if (b->lines == 40) {
+    const char *star = memchr(line + 7, '*', length - 7);
+    if (!star) return;
+    char key[6] = {0}, fields[251];
+    for (int j = 0; j < 5; j++)
+        key[j] = tolower((unsigned char)line[j+1]);
+    const char *f[32] = {key, fields};
+    unsigned n = 2;
+    char *p = fields;
+    for (const char *s = line + 7; s < star; s++) {
+        if (*s == ',') {
+            if (n == 32) { b->truncated = true; return; }
+            *p++ = 0;
+            f[n++] = p;
+        } else *p++ = *s;
+    }
+    *p++ = 0;
+    const char *type = key + 2;
+    if (!strcmp(type, "gsa")) {
+        solution(b, f, n);
+        return;
+    }
+    if (!strcmp(type, "gsv")) {
+        observations(b, line + 1, f, n);
+        return;
+    }
+    if (b->lines == sizeof b->records / sizeof b->records[0]) {
         b->truncated = true;
         return;
     }
-    const char *star = memchr(line + 7, '*', length - 7);
-    if (!star) return;
     unsigned i = b->lines++;
-    for (int j = 0; j < 5; j++)
-        b->records[i].key[j] = tolower((unsigned char)line[j+1]);
-    char *p = b->records[i].fields;
-    unsigned n = 2;
-    for (const char *s = line + 7; s < star; s++) {
-        if (*s == ',') {
-            if (n == 32) { b->lines--; b->truncated = true; return; }
-            n++;
-            *p++ = 0;
-        } else *p++ = *s;
-    }
-    *p = 0;
+    memcpy(b->records[i].key, key, sizeof key);
+    memcpy(b->records[i].fields, fields, p - fields);
     b->records[i].n = n;
-    const char *f[32];
-    unpack(b, i, f);
-    const char *type = f[0] + 2;
     position_t *a = &b->nav;
     if (!strcmp(f[0], "gngga") && n >= 10) {
         a->lat = nmea_degrees(f[2], f[3], true);
@@ -81,20 +150,6 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     } else if (!strcmp(type, "rmc") && n >= 9 && !strcmp(f[2], "A")) {
         a->speed = atof(f[7]) * 1.852;
         a->course = atof(f[8]);
-    } else if (!strcmp(type, "gsa") && n >= 18 && !strcmp(f[2], "3") && value(f[17]) > 0) {
-        b->vdop = value(f[17]);
-    } else if (!strcmp(type, "gsv")) {
-        for (unsigned j = 4; j + 3 < n; j += 4) {
-            if (!*f[j]) continue;
-            if (b->count == 80) { b->truncated = true; break; }
-            satellite_t *s = &b->sky[b->count++];
-            snprintf(s->id, sizeof s->id, "%.2s%.5s", line + 1, f[j]);
-            s->system = system_id(f[0]);
-            s->prn = atoi(f[j]);
-            s->el = atoi(f[j+1]);
-            s->az = atoi(f[j+2]);
-            s->snr = atoi(f[j+3]);
-        }
     }
 }
 
@@ -107,20 +162,11 @@ static int strongest(const void *a, const void *b)
 
 void block_finish(block_t *b)
 {
-    for (unsigned i = 0; i < b->lines; i++) {
-        const char *f[32];
-        unsigned n = unpack(b, i, f);
-        if (strcmp(f[0]+2, "gsa") || n < 15 || atoi(f[2]) < 2) continue;
-        int system = n > 18 && *f[18] ? atoi(f[18]) : system_id(f[0]);
-        for (unsigned j = 3; j <= 14; j++) {
-            int id = atoi(f[j]);
-            if (!id) continue;
-            for (unsigned k = 0; k < b->count; k++) {
-                satellite_t *s = &b->sky[k];
-                if (id == s->prn && (!system || s->system == system)) s->used = true;
-            }
-        }
-    }
+    unsigned visible = 0;
+    for (unsigned i = 0; i < b->count; i++)
+        if (b->sky[i].visible)
+            b->sky[visible++] = b->sky[i];
+    b->count = visible;
     qsort(b->sky, b->count, sizeof b->sky[0], strongest);
 }
 
@@ -150,20 +196,31 @@ void block_json(const block_t *b, cJSON *root)
     number(root, "block_duration_us", b->end - b->start);
     cJSON_AddBoolToObject(root, "complete", b->complete);
     cJSON_AddBoolToObject(root, "truncated", b->truncated);
+    cJSON *sky = cJSON_AddObjectToObject(root, "GNGSV");
+    if (!sky) return;
+    for (unsigned i = 0; i < b->count; i++) {
+        const satellite_t *s = &b->sky[i];
+        cJSON *sat = cJSON_AddObjectToObject(sky, s->id);
+        if (!sat) return;
+        number(sat, "elevation", s->el < 0 ? NAN : s->el);
+        number(sat, "azimuth", s->az < 0 ? NAN : s->az);
+        number(sat, "snr", s->snr < 0 ? NAN : s->snr);
+        number(sat, "used", s->used ? 1 : 0);
+    }
+    if (b->gsa.fix) {
+        cJSON *gsa = cJSON_AddObjectToObject(root, "GNGSA");
+        if (!gsa) return;
+        number(gsa, "fix", b->gsa.fix);
+        number(gsa, "pdop", b->gsa.pdop);
+        number(gsa, "hdop", b->gsa.hdop);
+        number(gsa, "vdop", b->gsa.vdop);
+    }
     for (unsigned i = 0; i < b->lines; i++) {
         const char *f[32];
         unsigned n = unpack(b, i, f);
         const char *type = f[0]+2;
-        cJSON *o;
-        if (!strcmp(type,"gsa") || !strcmp(type,"gsv")) {
-            cJSON *a = cJSON_GetObjectItemCaseSensitive(root, f[0]);
-            if (!a) a = cJSON_AddArrayToObject(root, f[0]);
-            o = cJSON_CreateObject();
-            if (!cJSON_AddItemToArray(a, o)) { cJSON_Delete(o); return; }
-        } else {
-            if (cJSON_GetObjectItemCaseSensitive(root, f[0])) continue;
-            o = cJSON_AddObjectToObject(root, f[0]);
-        }
+        if (cJSON_GetObjectItemCaseSensitive(root, f[0])) continue;
+        cJSON *o = cJSON_AddObjectToObject(root, f[0]);
         if (!o) return;
 #define F(...) fields(o, f, n, (const char *[]){__VA_ARGS__, NULL})
         if (!strcmp(type,"gga"))
@@ -180,24 +237,7 @@ void block_json(const block_t *b, cJSON *root)
             F("time","day","month","year","zone_hours","zone_minutes");
         else if (!strcmp(type,"txt"))
             F("total","index","type","#text");
-        else if (!strcmp(type,"gsa")) {
-            F("#mode","fix_type","","","","","","","","","","","","","pdop","hdop","vdop","system_id");
-            cJSON *a = cJSON_AddArrayToObject(o,"satellites");
-            for (unsigned j = 3; j <= 14 && j < n; j++)
-                if (*f[j]) cJSON_AddItemToArray(a, cJSON_CreateNumber(atoi(f[j])));
-        } else if (!strcmp(type,"gsv")) {
-            F("total","index","in_view");
-            cJSON *a = cJSON_AddArrayToObject(o,"satellites");
-            for (unsigned j = 4; j+3 < n; j += 4) {
-                cJSON *s = cJSON_CreateObject();
-                if (!cJSON_AddItemToArray(a,s)) { cJSON_Delete(s); return; }
-                number(s,"id",value(f[j]));
-                number(s,"elevation",value(f[j+1]));
-                number(s,"azimuth",value(f[j+2]));
-                number(s,"snr",value(f[j+3]));
-            }
-            if (n >= 5 && n % 4 == 1) number(o,"signal_id",value(f[n-1]));
-        } else {
+        else {
             cJSON *a = cJSON_AddArrayToObject(o,"fields");
             for (unsigned j = 1; j < n; j++) cJSON_AddItemToArray(a,cJSON_CreateString(f[j]));
         }

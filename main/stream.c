@@ -136,7 +136,7 @@ void navigation(int page, cJSON *o, position_t *pos)
     bool live = nav.quality && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
-    double vertical = live ? latest.vdop : NAN;
+    double vertical = live && latest.gsa.fix == 3 && latest.gsa.vdop > 0 ? latest.gsa.vdop : NAN;
     // GNSS is HTTP-only. Serialize the copy after releasing the receiver lock.
     static block_t http_block;
     if (page == GNSS)
@@ -155,9 +155,9 @@ void navigation(int page, cJSON *o, position_t *pos)
             continue;
         cJSON *row = cJSON_CreateObject();
         cJSON_AddStringToObject(row, "id", s.id);
-        cJSON_AddNumberToObject(row, "elevation", s.el);
-        cJSON_AddNumberToObject(row, "azimuth", s.az);
-        cJSON_AddNumberToObject(row, "snr", s.snr);
+        cJSON_AddNumberToObject(row, "elevation", s.el < 0 ? 0 : s.el);
+        cJSON_AddNumberToObject(row, "azimuth", s.az < 0 ? 0 : s.az);
+        cJSON_AddNumberToObject(row, "snr", s.snr < 0 ? 0 : s.snr);
         cJSON_AddBoolToObject(row, "used", s.used);
         cJSON_AddItemToArray(rows, row);
     }

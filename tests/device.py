@@ -49,7 +49,13 @@ for page in pages + ["gnss"]:
         assert not {"uart_bytes", "valid_nmea"}.intersection(data)
     if page == "gnss" and "gngga" in data:
         assert data["block_start_us"] <= data["block_end_us"]
-        assert isinstance(data.get("gngsa", []), list)
+        assert isinstance(data["GNGSV"], dict)
+        for key, sat in data["GNGSV"].items():
+            assert key[:2].isupper() and key[2:].isdigit()
+            assert set(sat) == {"elevation", "azimuth", "snr", "used"}
+            assert type(sat["used"]) is int and sat["used"] in (0, 1)
+        if "GNGSA" in data:
+            assert set(data["GNGSA"]) == {"fix", "pdop", "hdop", "vdop"}
     if page == "nav_sky":
         signals = [s["snr"] for s in data["satellites"]]
         assert signals == sorted(signals, reverse=True)
