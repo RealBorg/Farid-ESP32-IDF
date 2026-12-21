@@ -32,13 +32,13 @@ static satellite_t *satellite(block_t *b, const char *prefix, const char *prn)
     unsigned number = (unsigned)atoi(prn);
     snprintf(id, sizeof id, "%.2s%02u", prefix, number % 1000);
     for (unsigned i = 0; i < b->count; i++)
-        if (!strcmp(b->sky[i].id, id))
-            return &b->sky[i];
+        if (!strcmp(b->GNGSV[i].id, id))
+            return &b->GNGSV[i];
     if (b->count == 80) {
         b->truncated = true;
         return NULL;
     }
-    satellite_t *s = &b->sky[b->count++];
+    satellite_t *s = &b->GNGSV[b->count++];
     strcpy(s->id, id);
     return s;
 }
@@ -49,11 +49,11 @@ static void solution(block_t *b, const char **f, unsigned n)
         return;
     int fix = *f[2] - '0';
     // The receiver normally repeats identical DOPs for every constellation.
-    if (fix > b->gsa.fix) {
-        b->gsa.fix = fix;
-        b->gsa.pdop = value(f[15]);
-        b->gsa.hdop = value(f[16]);
-        b->gsa.vdop = value(f[17]);
+    if (fix > b->GNGSA.fix) {
+        b->GNGSA.fix = fix;
+        b->GNGSA.pdop = value(f[15]);
+        b->GNGSA.hdop = value(f[16]);
+        b->GNGSA.vdop = value(f[17]);
     }
     if (fix < 2 || n < 19)
         return;
@@ -99,7 +99,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         memset(b, 0, sizeof *b);
         b->start = tick - wire_us(length, baud);
         b->nav.tick = tick;
-        b->gsa.pdop = b->gsa.hdop = b->gsa.vdop = NAN;
+        b->GNGSA.pdop = b->GNGSA.hdop = b->GNGSA.vdop = NAN;
     }
     if (!b->nav.tick || b->complete) return;
     b->end = tick;
@@ -108,7 +108,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     if (!star) return;
     char key[6] = {0}, fields[251];
     for (int j = 0; j < 5; j++)
-        key[j] = tolower((unsigned char)line[j+1]);
+        key[j] = toupper((unsigned char)line[j+1]);
     const char *f[32] = {key, fields};
     unsigned n = 2;
     char *p = fields;
@@ -121,11 +121,11 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     }
     *p++ = 0;
     const char *type = key + 2;
-    if (!strcmp(type, "gsa")) {
+    if (!strcmp(type, "GSA")) {
         solution(b, f, n);
         return;
     }
-    if (!strcmp(type, "gsv")) {
+    if (!strcmp(type, "GSV")) {
         observations(b, line + 1, f, n);
         return;
     }
@@ -138,7 +138,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     memcpy(b->records[i].fields, fields, p - fields);
     b->records[i].n = n;
     position_t *a = &b->nav;
-    if (!strcmp(f[0], "gngga") && n >= 10) {
+    if (!strcmp(f[0], "GNGGA") && n >= 10) {
         a->lat = nmea_degrees(f[2], f[3], true);
         a->lon = nmea_degrees(f[4], f[5], false);
         a->alt = value(f[9]);
@@ -147,7 +147,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         if (strlen(f[6]) == 1 && *f[6] >= '1' && *f[6] <= '5' &&
             isfinite(a->lat) && isfinite(a->lon) && isfinite(a->alt))
             a->quality = *f[6] - '0';
-    } else if (!strcmp(type, "rmc") && n >= 9 && !strcmp(f[2], "A")) {
+    } else if (!strcmp(type, "RMC") && n >= 9 && !strcmp(f[2], "A")) {
         a->speed = atof(f[7]) * 1.852;
         a->course = atof(f[8]);
     }
@@ -164,10 +164,10 @@ void block_finish(block_t *b)
 {
     unsigned visible = 0;
     for (unsigned i = 0; i < b->count; i++)
-        if (b->sky[i].visible)
-            b->sky[visible++] = b->sky[i];
+        if (b->GNGSV[i].visible)
+            b->GNGSV[visible++] = b->GNGSV[i];
     b->count = visible;
-    qsort(b->sky, b->count, sizeof b->sky[0], strongest);
+    qsort(b->GNGSV, b->count, sizeof b->GNGSV[0], strongest);
 }
 
 static void number(cJSON *o, const char *key, double v)
@@ -199,7 +199,7 @@ void block_json(const block_t *b, cJSON *root)
     cJSON *sky = cJSON_AddObjectToObject(root, "GNGSV");
     if (!sky) return;
     for (unsigned i = 0; i < b->count; i++) {
-        const satellite_t *s = &b->sky[i];
+        const satellite_t *s = &b->GNGSV[i];
         cJSON *sat = cJSON_AddObjectToObject(sky, s->id);
         if (!sat) return;
         number(sat, "elevation", s->el < 0 ? NAN : s->el);
@@ -207,13 +207,13 @@ void block_json(const block_t *b, cJSON *root)
         number(sat, "snr", s->snr < 0 ? NAN : s->snr);
         number(sat, "used", s->used ? 1 : 0);
     }
-    if (b->gsa.fix) {
+    if (b->GNGSA.fix) {
         cJSON *gsa = cJSON_AddObjectToObject(root, "GNGSA");
         if (!gsa) return;
-        number(gsa, "fix", b->gsa.fix);
-        number(gsa, "pdop", b->gsa.pdop);
-        number(gsa, "hdop", b->gsa.hdop);
-        number(gsa, "vdop", b->gsa.vdop);
+        number(gsa, "fix", b->GNGSA.fix);
+        number(gsa, "pdop", b->GNGSA.pdop);
+        number(gsa, "hdop", b->GNGSA.hdop);
+        number(gsa, "vdop", b->GNGSA.vdop);
     }
     for (unsigned i = 0; i < b->lines; i++) {
         const char *f[32];
@@ -223,19 +223,19 @@ void block_json(const block_t *b, cJSON *root)
         cJSON *o = cJSON_AddObjectToObject(root, f[0]);
         if (!o) return;
 #define F(...) fields(o, f, n, (const char *[]){__VA_ARGS__, NULL})
-        if (!strcmp(type,"gga"))
+        if (!strcmp(type,"GGA"))
             F("time","latitude","","longitude","","quality","satellites","hdop","altitude",
               "#altitude_unit","geoid_separation","#geoid_unit","dgps_age","#station");
-        else if (!strcmp(type,"gll"))
+        else if (!strcmp(type,"GLL"))
             F("latitude","","longitude","","time","#status","#mode");
-        else if (!strcmp(type,"rmc"))
+        else if (!strcmp(type,"RMC"))
             F("time","#status","latitude","","longitude","","speed_knots","course","#date",
               "variation","#direction","#mode","#navigation_status");
-        else if (!strcmp(type,"vtg"))
+        else if (!strcmp(type,"VTG"))
             F("true_course","","magnetic_course","","speed_knots","","speed_kmh","","#mode");
-        else if (!strcmp(type,"zda"))
+        else if (!strcmp(type,"ZDA"))
             F("time","day","month","year","zone_hours","zone_minutes");
-        else if (!strcmp(type,"txt"))
+        else if (!strcmp(type,"TXT"))
             F("total","index","type","#text");
         else {
             cJSON *a = cJSON_AddArrayToObject(o,"fields");

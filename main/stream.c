@@ -136,14 +136,14 @@ void navigation(int page, cJSON *o, position_t *pos)
     bool live = nav.quality && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
-    double vertical = live && latest.gsa.fix == 3 && latest.gsa.vdop > 0 ? latest.gsa.vdop : NAN;
+    double vertical = live && latest.GNGSA.fix == 3 && latest.GNGSA.vdop > 0 ? latest.GNGSA.vdop : NAN;
     // GNSS is HTTP-only. Serialize the copy after releasing the receiver lock.
     static block_t http_block;
     if (page == GNSS)
         http_block = latest;
     satellite_t sky[80];
     unsigned count = now - latest.end <= 3 * SECOND ? latest.count : 0;
-    memcpy(sky, latest.sky, count * sizeof *sky);
+    memcpy(sky, latest.GNGSV, count * sizeof *sky);
     if (page != TRACK)
         xSemaphoreGive(lock);
     cJSON *rows = page == SKY ? cJSON_AddArrayToObject(o, "satellites") : NULL;

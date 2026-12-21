@@ -40,19 +40,27 @@ int main(void)
     assert(b.complete && b.count == 18 && !b.truncated);
     assert(b.start == SECOND - (int64_t)(strlen(sample[0])+2)*10000000/115200);
     assert(b.end == SECOND + 98000);
-    assert(!strcmp(b.sky[0].id, "GP13") && b.sky[0].snr == 27);
+    assert(!strcmp(b.GNGSV[0].id, "GP13") && b.GNGSV[0].snr == 27);
     int used = 0;
     for (unsigned i = 0; i < b.count; i++) {
-        if (i) assert(b.sky[i-1].snr >= b.sky[i].snr);
-        used += b.sky[i].used;
+        if (i) assert(b.GNGSV[i-1].snr >= b.GNGSV[i].snr);
+        used += b.GNGSV[i].used;
     }
     assert(used == 8);
     cJSON *o = cJSON_CreateObject();
     block_json(&b, o);
-    cJSON *gga = cJSON_GetObjectItem(o, "gngga");
+    const char *keys[] = {"GNGGA", "GNGLL", "GNGSA", "GNGSV", "GNRMC", "GNVTG", "GNZDA", "GPTXT"};
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++)
+        assert(cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(o, keys[i])));
+    assert(!cJSON_GetObjectItemCaseSensitive(o, "gngga"));
+    cJSON *gga = cJSON_GetObjectItemCaseSensitive(o, "GNGGA");
     assert(fabs(cJSON_GetObjectItem(gga, "latitude")->valuedouble - 12.5) < 1e-8);
     assert(fabs(cJSON_GetObjectItem(gga, "longitude")->valuedouble - 45.25) < 1e-8);
-    assert(b.lines == 6);
+    const char *stored[] = {"GNGGA", "GNGLL", "GNRMC", "GNVTG", "GNZDA", "GPTXT"};
+    assert(b.lines == sizeof stored / sizeof *stored);
+    for (unsigned i = 0; i < b.lines; i++)
+        assert(!strcmp(b.records[i].key, stored[i]));
+    assert(b.GNGSA.fix == 3);
     cJSON *sky = cJSON_GetObjectItemCaseSensitive(o, "GNGSV");
     assert(cJSON_IsObject(sky) && cJSON_GetArraySize(sky) == 18);
     assert(!cJSON_GetObjectItem(o, "gpgsv") && !cJSON_GetObjectItem(o, "bdgsv") &&
@@ -98,7 +106,7 @@ int main(void)
         block_add(&b, extra[i], strlen(extra[i]), 2*SECOND + i, 9600);
     block_finish(&b);
     assert(b.count == 5);
-    assert(!strcmp(b.sky[1].id, "GP12") && b.sky[1].used && b.sky[1].snr == 25);
-    assert(!strcmp(b.sky[2].id, "GL12") && !b.sky[2].used);
+    assert(!strcmp(b.GNGSV[1].id, "GP12") && b.GNGSV[1].used && b.GNGSV[1].snr == 25);
+    assert(!strcmp(b.GNGSV[2].id, "GL12") && !b.GNGSV[2].used);
     puts("FARID block tests passed");
 }

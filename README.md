@@ -173,7 +173,8 @@ sentence completion. The end timestamp records the last sentence completion.
 Both are monotonic microseconds, subject to UART buffering and scheduling.
 
 `/gnss.json` retains summary fields and adds `block_start_us`, `block_end_us`,
-`block_duration_us`, and lowercase sentence keys such as `gngga` and `gnrmc`.
+`block_duration_us`, and uppercase sentence keys such as `GNGGA` and `GNRMC`.
+Summary and nested field names retain their original casing.
 Coordinates use signed decimal degrees. Missing numbers are null.
 
 `GNGSV` merges GPS (GP), BeiDou (BD) and GLONASS (GL) into one object.

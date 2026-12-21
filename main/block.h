@@ -15,8 +15,8 @@ typedef struct {
     struct {
         int fix;
         double pdop, hdop, vdop;
-    } gsa;
-    satellite_t sky[80];
+    } GNGSA;
+    satellite_t GNGSV[80];
     unsigned count, lines;
     // Keep tokenized fields in the snapshot, without pointers into the UART buffer.
     struct {

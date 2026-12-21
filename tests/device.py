@@ -47,7 +47,9 @@ for page in pages + ["gnss"]:
         assert set(data) == {"messages"}
     if page in ("time_stat", "gnss", "nav_stat"):
         assert not {"uart_bytes", "valid_nmea"}.intersection(data)
-    if page == "gnss" and "gngga" in data:
+    if page == "gnss" and "block_start_us" in data:
+        assert "GNGGA" in data
+        assert all(key.isupper() for key, obj in data.items() if isinstance(obj, dict))
         assert data["block_start_us"] <= data["block_end_us"]
         assert isinstance(data["GNGSV"], dict)
         for key, sat in data["GNGSV"].items():
