@@ -21,8 +21,10 @@ void tracks_init(void)
 {
     memory = xSemaphoreCreateMutex();
     file = xSemaphoreCreateMutex();
-    point_t *ring =
-        heap_caps_malloc(2 * CAPACITY * sizeof *ring, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    point_t *ring = NULL;
+#ifdef CONFIG_SPIRAM
+    ring = heap_caps_malloc(2 * CAPACITY * sizeof *ring, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
     if (!ring)
         ring = malloc(2 * CAPACITY * sizeof *ring);
     ESP_ERROR_CHECK(memory && file && ring ? ESP_OK : ESP_ERR_NO_MEM);

@@ -4,7 +4,7 @@
 #include <stdint.h>
 #define SECOND 1000000LL
 #define SERIAL_SAMPLES 9
-typedef enum { WAITING, COARSE, SIGNAL, FIX, PPS } source_t;
+typedef enum { WAITING, COARSE, SIGNAL, FIX, PPS, RADIO_TIME, IP_TIME } source_t;
 
 // Value copy for readers. UTC is Unix time, monotonic ticks are microseconds.
 typedef struct {
@@ -12,6 +12,9 @@ typedef struct {
     int32_t ppb, uncertainty, wire, latency;
     uint32_t baud, revision, pairs, nmea_sigma, pps_sigma, phase_sigma, rate_sigma_ppb;
     source_t source;
+    uint32_t upstream, root_delay; // IPv4 bytes in network order, delay in NTP 16.16
+    uint8_t stratum, leap;
+    int64_t valid_until;
     bool calibrated, holdover, satellite;
     int64_t pps_tick, reference_utc, nmea_residual;
     uint32_t hold_error, nmea_error, serial_rate_sigma, oscillator_rate_sigma;

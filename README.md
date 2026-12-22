@@ -1,14 +1,57 @@
 # FARID for ESP-IDF
 
-Experimental native C time server for the **Heltec WiFi LoRa 32 V4.3** with
-the L76K attached. This ESP-IDF port of
+Experimental native C time server for the **Heltec WiFi LoRa 32 V3** and
+**V4.3** with L76K. This ESP-IDF port of
 [FARID MicroPython](https://github.com/RealBorg/Farid-ESP32/tree/testing)
 combines GNSS timing, interleaved NTP, a local display, navigation, LoRa and LAN services.
 
 ## Build and run
 
-Tested with the ESP-IDF v5.5.2 toolchain for ESP32-S3. Use an
+Targeting the ESP-IDF v5.5.2 toolchain for ESP32-S3. Use an
 [activated ESP-IDF environment](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/get-started/index.html).
+
+## Heltec WiFi LoRa 32 V3 installation
+
+Use the ESP32-S3 V3 profile for an 8 MB board with a CP2102 USB bridge and
+no GNSS module. The V4.3 remains the default. Keep the two build directories
+separate. The V3 configuration lives in `build-v3/sdkconfig` and uses a 6 MiB
+LittleFS partition. Both profiles use the same JSON format and serial commands.
+
+**Migrating from Meshtastic:** back up your firmware, keys and settings first.
+The first installation replaces the existing firmware and partition layout.
+Old filesystem data can prevent LittleFS from mounting. For a clean migration,
+only after backing up and confirming the correct board, run the optional
+`erase-flash` command below once. It erases the entire selected board.
+Skip it on subsequent updates.
+
+```sh
+export FARID_PORT=/dev/ttyUSB0
+idf.py -B build-v3 -DFARID_V3=ON build
+# Optional, destructive first migration only
+# idf.py -B build-v3 -DFARID_V3=ON -p "$FARID_PORT" erase-flash
+idf.py -B build-v3 -DFARID_V3=ON -p "$FARID_PORT" flash
+# Wait for boot, with the serial monitor closed
+./faridctl ls
+umask 077
+cp example-v3.json config.json
+# Edit config.json for this board before uploading
+./faridctl cp config.json :
+./faridctl reboot
+```
+
+[example-v3.json](example-v3.json) enables passive radio synchronization and
+leaves Wi-Fi and scheduled transmissions off. For LAN access set SSID and PSK.
+Leave IP empty for DHCP or assign a unique IP such as 192.168.1.101 with the
+appropriate mask and gateway. To test IP fallback set `net.ntp_server` to an
+independent upstream. Avoid choosing a machine that follows this receiver.
+
+The V3 skips the GNSS UART and control pins, the GNSS TCP worker and the
+large navigation ring. It uses UART0 at 115200 for faridctl, GPIO37 low for
+battery measurement and direct SX1262 power control without the V4 FEM.
+GNSS navigation requires the V4 receiver. Both profiles use GPIO14 for DIO1.
+
+## V4.3 installation
+
 The defaults select 16 MB flash, 2 MB quad PSRAM hardware, a single large
 app partition and the USB Serial/JTAG console.
 
@@ -338,6 +381,68 @@ The optional `CONFIG_FARID_LORA_TX` gate applies only to the HTTP form
 `/lora_send`. Enabling it lets anyone on the LAN submit plaintext messages.
 The form starts with the JSON values and retains its previous per-send overrides.
 
+## NTP clients and broadcasts
+
+The three settings below are optional on both boards. Old JSON files continue
+to work. All three are disabled when omitted.
+
+| Key | Meaning |
+| --- | --- |
+| `net.ntp_server` | IPv4 address or hostname, empty disables UDP polling |
+| `lora.ntp_broadcast` | UTC interval in seconds, 1–3600, zero disables transmission |
+| `lora.ntp_listen` | 1 to accept interleaved broadcasts on this network ID, 0 to ignore |
+
+For an initial pair, set `lora.ntp_broadcast` to 16 on .106 and
+`lora.ntp_listen` to 1 on .101. Keep channel, bandwidth, spreading factor,
+coding rate and network ID identical. Set the normal location beacon interval
+to zero during timing tests. Check antenna, power and aggregate airtime
+before transmitting. The 58-byte SF7/BW125 CR4/5 frame takes about 113 ms.
+The scheduler skips a slot when busy and suppresses intervals too short for
+one packet plus 100 ms. Allow extra space for other broadcasters.
+
+The radio source ID is the configured IPv4 address, even with Wi-Fi off, or
+the current DHCP address. Transmission waits for an address and a live GNSS
+or IP reference. LoRa-derived time is never rebroadcast on LoRa. The last
+address octet modulo four selects the quarter of the UTC interval. With
+16 seconds, .104 through .107 start at seconds 0, 4, 8 and 12 modulo 16.
+Identical slots can collide. No IP or UDP stack runs on the radio link.
+
+Each binary frame contains the network ID, byte 123, four source IPv4 bytes,
+four broadcast bytes (255.255.255.255) and a 48-byte NTPv4 mode 5 packet.
+The SX1262 supplies CRC. Text messages keep their existing framing.
+[RFC 9769 section 4](https://www.rfc-editor.org/rfc/rfc9769.html#section-4)
+defines the timestamp pairing. The transmit field estimates this packet's
+end. The next origin field carries the previous TxDone time. The receiver
+pairs that with the previous RxDone edge for that source. Initial acquisition
+takes two matching frames. Missing, duplicate or unpaired frames do not
+discipline the clock. Eight peers can be tracked. The first live radio peer
+remains selected until expiry, two advertised poll periods after reception.
+
+The UDP client runs independently in STA mode every 64 seconds. It resolves
+one IPv4 upstream, sends mode 3 to port 123 and accepts a matching 48-byte
+mode 4 reply. It estimates UTC from the two server timestamps and the local
+monotonic round trip. It expires after 192 seconds. Both clients estimate
+oscillator rate from successive observations. Selection order is live GNSS,
+LoRa, IP, then unsynchronized holdover. Downstream UDP replies use the
+upstream IPv4 reference ID and increment stratum. Clients are unauthenticated.
+Use only trusted sources. A network ID and CRC cannot authenticate time.
+
+Check `/time_stat.json` for source, upstream, stratum and synchronization,
+and `/lora_stat.json` for tx_edges, rx_edges, missed_edges, ntp_sent and
+ntp_samples. DIO1 carries both completion IRQs. MCPWM latches the rising
+edge while SPI status identifies the event. On V4, dated GPIO41 PPS captures
+bracketing TxDone allow interpolation before the next broadcast. Otherwise
+the current clock mapping estimates UTC at the captured edge. The diagnostic
+event_ns is local monotonic time. event_utc_s and event_utc_ns give the
+corresponding transmitted timestamp in separate integer fields.
+
+This is experimental one-way LoRa time transfer. Radio processing delay
+and propagation are uncalibrated. The receiver currently assumes zero path
+correction and adds a provisional 1 ms dispersion allowance plus clock aging.
+Raw event timestamps retain nanoseconds. The shared clock and UDP service
+still operate in microseconds. Neither sub-microsecond accuracy nor the
+dispersion model has been verified on hardware.
+
 ## Check the time service
 
 On a trusted LAN, substitute the IP reported by the board.
@@ -353,6 +458,8 @@ curl http://192.168.1.106/time_stat.json
 | 2 | NMEA SAT | A positive GSV signal was seen in this block, no fix required |
 | 3 | GNSS FIX | GGA reports fix quality 1–5 |
 | 4 | PPS | Three consecutive plausible GGA and hardware pulse pairs |
+| 5 | LoRa | Interleaved LoRa broadcast client |
+| 6 | NTP | IPv4 unicast client |
 | — | HOLDOVER | Coasting since PPS, or no matched timing observation for over two seconds |
 
 Valid mode-3 IPv4 NTPv3/v4 requests receive replies throughout acquisition
@@ -363,6 +470,7 @@ Check `reference_id`, `synchronized` and `dispersion_us` on /time_stat.json.
 | --- | --- |
 | PPS | A locked observation within two seconds. Uses PPS phase, rate and oscillator wander. |
 | NMEA | A matched observation within two seconds with positive GSV SNR in that block. The oscillator estimate is capped by the serial path error when usable. |
+| LoRa / NTP | Active secondary reference. Wire reference ID is the upstream IPv4 address. |
 | LCL | No current reference. Oscillator uncertainty grows with time. LI=3 and stratum 16 mark the reply unsynchronized. |
 
 Before the first UTC observation the reference timestamp is zero, root
@@ -391,11 +499,11 @@ Check `chronyc ntpdata 192.168.1.106` and `chronyc sourcestats -v`.
 Compare runs with and without xleave at the same polling interval. Log
 offset, dispersion, delay, source transitions and resets against an independent
 reference. Test through several capture-counter wraps, loss and reacquisition
-of PPS, and a Wi-Fi disconnect. Verify the switch to unsynchronized LCL replies when GNSS stops.
+of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sources expire.
 
 ## Timing design and limitations
 
-- The receiver task owns all estimator state. Readers take a short protected
+- Each input owns its estimator state. Readers take a short protected
   copy. No socket calls or floating-point work occur in the capture ISR.
 - MCPWM latches GPIO41 rising edges. A software capture during startup relates the free-running counter to esp_timer. The task resolves
   rollover against monotonic time. CPU speed is fixed within each battery profile. APB stays at 80 MHz

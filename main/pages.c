@@ -38,6 +38,14 @@ void note(const char *fmt, ...)
     portEXIT_CRITICAL(&guard);
     ESP_LOGI("farid", "%s", line);
 }
+bool station_ready(void)
+{
+    return atomic_load(&station) != 0;
+}
+uint32_t local_address(void)
+{
+    return settings.address.ip.addr ? settings.address.ip.addr : atomic_load(&station);
+}
 void station_ip(uint32_t ip)
 {
     station = ip;
@@ -63,7 +71,14 @@ cJSON *page_data(int page, daily_t cache[2])
     case DETAIL: {
         STR("source", clock_source(m, now));
         STR("reference_id", ntp_reference(&m, now));
-        cJSON_AddBoolToObject(o, "synchronized", ntp_reference(&m, now)[0] != 'L');
+        NUM("stratum", !strcmp(ntp_reference(&m, now), "LCL") ? 16 : m.stratum ? m.stratum : 1);
+        if (m.upstream) {
+            esp_ip4_addr_t ref = {.addr = m.upstream};
+            char peer[16];
+            snprintf(peer, sizeof peer, IPSTR, IP2STR(&ref));
+            STR("upstream", peer);
+        }
+        cJSON_AddBoolToObject(o, "synchronized", strcmp(ntp_reference(&m, now), "LCL") != 0);
         if (m.source) {
             int64_t us = utc_at(m, now);
             time_t sec = us / SECOND;
@@ -127,7 +142,7 @@ cJSON *page_data(int page, daily_t cache[2])
         NUM("heap_free", esp_get_free_heap_size());
         NUM("internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         NUM("psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-        STR("board", "Heltec V4.3");
+        STR("board", BOARD_NAME);
         STR("cpu", "ESP32-S3");
         STR("idf", esp_get_idf_version());
         NUM("reset_reason", esp_reset_reason());
@@ -336,11 +351,11 @@ static esp_err_t get(httpd_req_t *req)
                  "<label>Address<input type=number min=0 max=65535 value=%d id=a "
                  "required></label><label>Net "
                  "ID<input type=number min=0 max=255 value=%d id=n required></label><br>"
-                 "<label>TX power (dBm) <input type=number min=4 max=28 value=%d id=p "
+                 "<label>TX power (dBm) <input type=number min=4 max=%d value=%d id=p "
                  "required></label> <output id=w></output><br>"
                  "Message<input id=m required maxlength=249 pattern='[ "
                  "-~]+'><button>Send</button></fieldset></form><output id=result></output>",
-                 settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+                 settings.lora_addr, settings.lora_netid, MAX_TX_DBM, settings.lora_pwr);
         CHUNK(line);
 #ifdef CONFIG_FARID_LORA_TX
         CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "

@@ -88,13 +88,14 @@ def convert(path):
     v = validate(path)
     net = {k: v[k] for k in ("ssid", "ip", "netmask", "gateway", "dns")}
     net["psk"] = v["password"]
+    net["ntp_server"] = ""
     return {
         "net": net,
         "home": {k[5:]: float(v[k]) if v[k] else 0 for k in HOME},
         "gnss": dict(baud=int(v["gps_baud"]), pps=int(v["pps"]),
                      calibration_us=int(v["calibration_us"])),
         "lora": {**{k[5:]: int(v[k]) for k in OPTIONS if k.startswith("lora_")},
-                 "beacon": int(v["beacon_interval"])},
+                 "ntp_broadcast": 0, "ntp_listen": 0, "beacon": int(v["beacon_interval"])},
         "tracking": {"autosave": int(v["tracking_autosave"])},
     }
 

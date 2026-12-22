@@ -1,4 +1,7 @@
 menu "FARID"
+    config FARID_V3
+        bool "Heltec WiFi LoRa 32 V3 hardware"
+        default n
     config FARID_POWER_POLICY
         bool
         default y

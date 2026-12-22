@@ -1,6 +1,7 @@
 {
   "net": {
     "ssid": "",
+    "ntp_server": "",
     "ip": "",
     "netmask": "",
     "gateway": "",
@@ -18,6 +19,8 @@
   },
   "lora": {
     "channel": 18,
+    "ntp_broadcast": 0,
+    "ntp_listen": 0,
     "bw": 0,
     "sf": 7,
     "cr": 1,

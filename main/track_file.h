@@ -1,9 +1,10 @@
 #pragma once
+#include "board.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
-#define CAPACITY 1440
+#define CAPACITY (BOARD_GNSS ? 1440 : 1)
 #define INTERVAL 60
 
 typedef struct {

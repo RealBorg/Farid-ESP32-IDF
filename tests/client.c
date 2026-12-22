@@ -1,0 +1,101 @@
+#include "ntp_client.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t address(unsigned last)
+{
+    uint8_t bytes[] = {192, 168, 1, last};
+    uint32_t ip;
+    memcpy(&ip, bytes, 4);
+    return ip;
+}
+
+static void test_udp(void)
+{
+    uint32_t self = address(101), ip = address(11);
+    int64_t epoch = 1800000000LL * NTP_NS;
+    uint8_t q[48] = {35}, p[48] = {36, 2}, out[48];
+    ntp_peer_t s = {0};
+    ntp_stamp_ns(q + 40, epoch);
+    memcpy(p + 24, q + 40, 8);
+    ntp_stamp_ns(p + 32, epoch + 1000000);
+    ntp_stamp_ns(p + 40, epoch + 1100000);
+    assert(!ip_sample(&s, ip, self, q, p, 47, NTP_NS, NTP_NS + 2100000));
+    p[24] ^= 1;
+    assert(!ip_sample(&s, ip, self, q, p, 48, NTP_NS, NTP_NS + 2100000));
+    p[24] ^= 1;
+    p[0] = 0xe4;
+    assert(!ip_sample(&s, ip, self, q, p, 48, NTP_NS, NTP_NS + 2100000));
+    p[0] = 36;
+    memcpy(p + 12, &self, 4);
+    assert(!ip_sample(&s, ip, self, q, p, 48, NTP_NS, NTP_NS + 2100000));
+    memset(p + 12, 0, 4);
+    assert(ip_sample(&s, ip, self, q, p, 48, NTP_NS, NTP_NS + 2100000));
+    assert(s.map.source == IP_TIME && s.map.stratum == 3 && s.map.root_delay == 131);
+    assert(utc_at(s.map, 2 * SECOND) == epoch / 1000 + SECOND);
+    history_t h = {0};
+    exchange_t x;
+    assert(reply(&h, self, q, 48, s.map, 2 * SECOND, out, &x));
+    assert(out[1] == 3 && !memcmp(out + 12, &ip, 4) && out[7] == 131);
+    assert(reply(&h, self, q, 48, s.map, 200 * SECOND, out, &x));
+    assert(out[1] == 16 && out[0] >> 6 == 3 && !memcmp(out + 12, "LCL", 4));
+}
+
+static void test_radio(void)
+{
+    assert(frame_airtime_us(7, 0, 1) == 112896);
+    assert(frame_airtime_us(7, 2, 1) == 28224);
+    uint32_t ip = address(106), self = address(101);
+    uint8_t f[RADIO_FRAME];
+    ntp_peer_t s = {0};
+    int64_t t = 1800000000LL * NTP_NS + 125;
+    mapping_t m = {.source = PPS, .tick = SECOND, .utc = t / 1000};
+    assert(!broadcast_frame(f, ip, 9, m, SECOND, t, 0, 0));
+    assert(broadcast_frame(f, ip, 9, m, SECOND, t, 0, 16));
+    assert(f[10] == 37 && f[11] == 1 && f[12] == 4 && !memcmp(f + 22, "PPS", 4));
+    assert(!radio_sample(&s, ip, 9, f, sizeof f, NTP_NS));
+    assert(!radio_sample(&s, self, 8, f, sizeof f, NTP_NS));
+    assert(!radio_sample(&s, self, 9, f, 57, NTP_NS));
+    assert(!s.previous_rx);
+    assert(!radio_sample(&s, self, 9, f, sizeof f, NTP_NS));
+    assert(s.previous_rx == NTP_NS && !s.map.source);
+    assert(broadcast_frame(f, ip, 9, m, SECOND, t + 16 * NTP_NS, t + 13, 16));
+    assert(radio_sample(&s, self, 9, f, sizeof f, 17 * NTP_NS));
+    assert(s.utc == t + 13 && s.local == NTP_NS && s.map.source == RADIO_TIME &&
+           s.map.stratum == 2);
+    assert(!radio_sample(&s, self, 9, f, sizeof f, 17 * NTP_NS));
+    assert(!broadcast_frame(f, self, 9, s.map, 17 * SECOND, t, 0, 16));
+    // Lose one frame. Only the next intact pair can update the clock.
+    assert(broadcast_frame(f, ip, 9, m, SECOND, t + 48 * NTP_NS, t + 32 * NTP_NS, 16));
+    assert(!radio_sample(&s, self, 9, f, sizeof f, 49 * NTP_NS));
+    assert(broadcast_frame(f, ip, 9, m, SECOND, t + 64 * NTP_NS, t + 48 * NTP_NS + 480000, 16));
+    assert(radio_sample(&s, self, 9, f, sizeof f, 65 * NTP_NS));
+    assert(s.map.ppb == 10000 && fresh(s.map, 66 * SECOND) && !fresh(s.map, 98 * SECOND));
+    assert(!strcmp(ntp_reference(&s.map, 66 * SECOND), "LoRa"));
+    assert(!strcmp(clock_source(s.map, 98 * SECOND), "HOLDOVER"));
+}
+
+int main(void)
+{
+    uint8_t p[8];
+    int64_t epoch = 2200000000LL * NTP_NS + 123456789;
+    ntp_stamp_ns(p, epoch);
+    assert(ntp_read_ns(p) == epoch);
+    assert(capture_ns(0, 0xfffffffe, 80, 0, 20000) == 25);
+    assert(capture_ns(1, 0, 80, 1, 10000) == 1013);
+    assert(capture_ns(0, 0, 80, 1, 53687091) == 53687091213LL);
+    assert(interpolate_ns(0, NTP_NS + 20000, epoch, NTP_NS / 2 + 10000) == epoch + NTP_NS / 2);
+    assert(!interpolate_ns(0, 2 * NTP_NS, epoch, NTP_NS / 2));
+    mapping_t ip = {.source = IP_TIME, .tick = SECOND, .valid_until = 192 * SECOND};
+    mapping_t radio = {.source = RADIO_TIME, .tick = SECOND, .valid_until = 48 * SECOND};
+    mapping_t gnss = {.source = PPS, .tick = SECOND};
+    assert(select_time(&gnss, &radio, &ip, 2 * SECOND).source == PPS);
+    assert(select_time(&gnss, &radio, &ip, 4 * SECOND).source == RADIO_TIME);
+    assert(select_time(&gnss, &radio, &ip, 50 * SECOND).source == IP_TIME);
+    mapping_t expired = select_time(&gnss, &radio, &ip, 200 * SECOND);
+    assert(!strcmp(ntp_reference(&expired, 200 * SECOND), "LCL"));
+    test_udp();
+    test_radio();
+    puts("FARID IP and interleaved LoRa tests passed");
+}

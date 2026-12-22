@@ -31,6 +31,8 @@ void measure_precision(int64_t (*read_tick)(void))
 
 const char *ntp_reference(const mapping_t *m, int64_t tick)
 {
+    if ((m->source == RADIO_TIME || m->source == IP_TIME) && fresh(*m, tick))
+        return m->source == RADIO_TIME ? "LoRa" : "NTP";
     if (m->source && tick >= m->tick && tick - m->tick <= 2 * SECOND) {
         if (m->source == PPS)
             return "PPS";
@@ -74,13 +76,18 @@ bool reply(history_t *h, uint32_t ip, const uint8_t *q, size_t len, mapping_t m,
     }
     memset(out, 0, 48);
     const char *ref = ntp_reference(&m, tick);
-    bool local = ref[0] == 'L';
-    out[0] = (local ? 0xc0 : 0) | (v << 3) | 4;
-    out[1] = local ? 16 : 1;
+    bool local = !strcmp(ref, "LCL");
+    bool remote = !local && (m.source == RADIO_TIME || m.source == IP_TIME);
+    out[0] = (local ? 0xc0 : remote ? m.leap << 6 : 0) | (v << 3) | 4;
+    out[1] = local ? 16 : remote ? m.stratum : 1;
     out[2] = 4;
     out[3] = (uint8_t)ntp_precision;
     u32(out + 8, dispersion_fixed(&m, tick));
-    memcpy(out + 12, ref, 4);
+    if (remote) {
+        u32(out + 4, m.root_delay);
+        memcpy(out + 12, &m.upstream, 4);
+    } else
+        memcpy(out + 12, ref, 4);
     if (m.source)
         stamp(out + 16, m.reference_utc ? m.reference_utc : m.utc);
     *x = (exchange_t){.rx = utc_at(m, tick), .v4 = v == 4};

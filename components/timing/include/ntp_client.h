@@ -1,0 +1,25 @@
+#pragma once
+#include "timing.h"
+
+#define RADIO_FRAME 58
+#define NTP_NS 1000000000LL
+// Local times are nanoseconds from boot. IPv4 values are network-order bytes.
+typedef struct {
+    mapping_t map;
+    int64_t local, utc, previous_rx, previous_tx;
+    uint32_t ip;
+} ntp_peer_t;
+void ntp_stamp_ns(uint8_t *p, int64_t ns);
+int64_t ntp_read_ns(const uint8_t *p);
+bool ip_sample(ntp_peer_t *peer, uint32_t ip, uint32_t self, const uint8_t request[48],
+               const uint8_t *packet, size_t size, int64_t t1, int64_t t4);
+bool radio_sample(ntp_peer_t *peer, uint32_t self, uint8_t net, const uint8_t *frame, size_t size,
+                  int64_t rx);
+bool broadcast_frame(uint8_t frame[RADIO_FRAME], uint32_t ip, uint8_t net, mapping_t m,
+                     int64_t tick, int64_t estimated_end_ns, int64_t previous_end_ns,
+                     unsigned interval);
+int64_t frame_airtime_us(unsigned sf, unsigned bw, unsigned cr);
+int64_t capture_ns(int64_t anchor, uint32_t base, uint32_t per_us, uint32_t count, int64_t now);
+int64_t interpolate_ns(int64_t a, int64_t b, int64_t epoch, int64_t event);
+mapping_t select_time(const mapping_t *gnss, const mapping_t *radio, const mapping_t *ip,
+                      int64_t now);

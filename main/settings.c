@@ -68,9 +68,9 @@ static bool network(cJSON *net, settings_t *s)
 {
     char ip[16], mask[16], gateway[16], dns[16];
 #define STR(name, buf) string(net, name, buf, sizeof(buf))
-    if (!fields(net, "ssid psk ip netmask gateway dns") || !STR("ssid", s->ssid) ||
-        !STR("psk", s->password) || !STR("ip", ip) || !STR("netmask", mask) ||
-        !STR("gateway", gateway) || !STR("dns", dns))
+    if (!fields(net, "ssid psk ip netmask gateway dns ntp_server") ||
+        !STR("ntp_server", s->ntp_server) || !STR("ssid", s->ssid) || !STR("psk", s->password) ||
+        !STR("ip", ip) || !STR("netmask", mask) || !STR("gateway", gateway) || !STR("dns", dns))
         return false;
 #undef STR
     size_t n = strlen(s->password);
@@ -127,7 +127,8 @@ static bool decode(cJSON *root, settings_t *s)
           *track = KEY(root, "tracking");
     if (!network(net, s) || !read_home(KEY(root, "home"), s) ||
         !fields(gnss, "baud pps calibration_us") ||
-        !fields(lora, "channel bw sf cr pwr netid addr beacon") || !fields(track, "autosave"))
+        !fields(lora, "channel bw sf cr pwr netid addr beacon ntp_broadcast ntp_listen") ||
+        !fields(track, "autosave"))
         return false;
 #define NUM(obj, key, dst, lo, hi)                                                                 \
     do {                                                                                           \
@@ -149,6 +150,8 @@ static bool decode(cJSON *root, settings_t *s)
     NUM(lora, "netid", s->lora_netid, 0, 255);
     NUM(lora, "addr", s->lora_addr, 0, 65535);
     NUM(lora, "beacon", s->beacon_interval, 0, UINT32_MAX);
+    NUM(lora, "ntp_broadcast", s->ntp_broadcast, 0, 3600);
+    NUM(lora, "ntp_listen", s->ntp_listen, 0, 1);
     NUM(track, "autosave", s->tracking_autosave, 0, UINT32_MAX);
     return true;
 }

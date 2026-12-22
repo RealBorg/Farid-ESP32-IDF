@@ -1,4 +1,5 @@
 #pragma once
+#include "board.h"
 #include "settings.h"
 #include "timing.h"
 void receiver_start(void);
@@ -37,3 +38,10 @@ void sleep_request(bool shutdown, void (*accepted)(void));
 void reboot_request(void (*accepted)(void));
 bool upload_config(const char *data);
 char *download_clockstate(void);
+void remote_time(mapping_t m);
+void discard_radio_edges(void);
+int64_t radio_edge_ns(void);
+int64_t pps_event_ns(int64_t event);
+uint32_t local_address(void);
+bool station_ready(void);
+void ip_client_start(void);

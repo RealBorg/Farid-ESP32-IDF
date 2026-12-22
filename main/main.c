@@ -45,8 +45,8 @@ void sleep_request(bool shutdown, void (*accepted)(void))
         xSemaphoreGive(housekeeping);
         return;
     }
-    receiver_pause(true);
     radio_pause(true);
+    receiver_pause(true);
     // Finish any concurrent track I/O before stopping the CPUs.
     tracks_quiesce();
     if (shutdown && settings.tracking_autosave && !tracks_flush_locked()) {
@@ -65,19 +65,21 @@ void sleep_request(bool shutdown, void (*accepted)(void))
         if (accepted)
             accepted();
         gpio_set_level(36, 1); // OLED Vext off
-        gpio_set_level(34, 1); // GNSS supply off
-        gpio_set_level(42, 0);
-        gpio_set_level(37, 0);
-        gpio_reset_pin(GPIO_NUM_38); // Avoid back-powering through UART TX.
-        gpio_set_pull_mode(GPIO_NUM_38, GPIO_FLOATING);
+        if (BOARD_GNSS) {
+            gpio_set_level(34, 1); // GNSS supply off
+            gpio_set_level(42, 0);
+            gpio_reset_pin(GPIO_NUM_38); // Avoid back-powering through UART TX.
+            gpio_set_pull_mode(GPIO_NUM_38, GPIO_FLOATING);
+        }
+        gpio_set_level(37, !BATTERY_ON);
         gpio_deep_sleep_hold_en();
         esp_deep_sleep_start();
     }
-    const gpio_num_t pins[] = {2, 5, 7, 34, 36, 40, 42};
-    for (unsigned i = 0; i < sizeof pins / sizeof *pins; i++)
+    const gpio_num_t pins[] = {36, 37, 2, 5, 7, 34, 40, 42};
+    for (unsigned i = 0; i < (BOARD_GNSS ? sizeof pins / sizeof *pins : 2); i++)
         gpio_hold_en(pins[i]);
     esp_err_t err = esp_light_sleep_start();
-    for (unsigned i = 0; i < sizeof pins / sizeof *pins; i++)
+    for (unsigned i = 0; i < (BOARD_GNSS ? sizeof pins / sizeof *pins : 2); i++)
         gpio_hold_dis(pins[i]);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
     rtc_gpio_hold_dis(GPIO_NUM_0);
@@ -130,7 +132,11 @@ void reboot_request(void (*accepted)(void))
 void app_main(void)
 {
     sleep_boot();
-    ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
+#ifdef CONFIG_SPIRAM
+    ESP_LOGI("farid", BOARD_NAME "; PSRAM %u bytes", (unsigned)esp_psram_get_size());
+#else
+    ESP_LOGI("farid", BOARD_NAME);
+#endif
     measure_precision(esp_timer_get_time);
     ESP_LOGI("ntp", "Measured clock precision 2^%d seconds", ntp_precision);
     tracks_init();

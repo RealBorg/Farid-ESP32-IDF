@@ -1,0 +1,35 @@
+{
+  "net": {
+    "ssid": "",
+    "ntp_server": "",
+    "ip": "",
+    "netmask": "",
+    "gateway": "",
+    "dns": "",
+    "psk": ""
+  },
+  "home": {
+    "latitude": 0,
+    "longitude": 0
+  },
+  "gnss": {
+    "baud": 115200,
+    "pps": 0,
+    "calibration_us": 0
+  },
+  "lora": {
+    "channel": 18,
+    "ntp_broadcast": 0,
+    "ntp_listen": 1,
+    "bw": 0,
+    "sf": 7,
+    "cr": 1,
+    "pwr": 22,
+    "netid": 0,
+    "addr": 0,
+    "beacon": 0
+  },
+  "tracking": {
+    "autosave": 0
+  }
+}

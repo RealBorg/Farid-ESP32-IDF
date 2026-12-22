@@ -6,8 +6,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_rom_crc.h"
+#ifdef CONFIG_FARID_V3
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
+#else
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#endif
 #include "esp_timer.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +45,11 @@ static bool receive(int timeout_ms)
     size_t n = 0;
     while (!timeout_ms || esp_timer_get_time() < until) {
         char c;
+#ifdef CONFIG_FARID_V3
+        if (uart_read_bytes(UART_NUM_0, &c, 1, timeout_ms ? 1 : portMAX_DELAY) != 1)
+#else
         if (usb_serial_jtag_read_bytes(&c, 1, timeout_ms ? 1 : portMAX_DELAY) != 1)
+#endif
             continue;
         if (c == '@')
             n = 0;
@@ -179,9 +188,14 @@ static void usb_task(void *arg)
 
 void usb_start(void)
 {
+#ifdef CONFIG_FARID_V3
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 2048, 0, 0, NULL, 0));
+    uart_vfs_dev_use_driver(UART_NUM_0);
+#else
     usb_serial_jtag_driver_config_t cfg = {.rx_buffer_size = 2048, .tx_buffer_size = 1024};
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
     usb_serial_jtag_vfs_use_driver();
+#endif
     line = malloc(2 * CONFIG_LIMIT + 65);
     ESP_ERROR_CHECK(line && xTaskCreate(usb_task, "faridctl", 10240, NULL, 3, NULL) == pdPASS
                         ? ESP_OK

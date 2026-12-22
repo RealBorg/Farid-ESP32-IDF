@@ -50,7 +50,7 @@ static int read_mv(void)
     if (!cal)
         return 0;
     int sum = 0;
-    gpio_set_level(37, 1);
+    gpio_set_level(37, BATTERY_ON);
     vTaskDelay(pdMS_TO_TICKS(5) + 2);
     for (int i = 0; i < 8; i++) {
         int raw, mv;
@@ -60,7 +60,7 @@ static int read_mv(void)
         }
         sum += mv;
     }
-    gpio_set_level(37, 0);
+    gpio_set_level(37, !BATTERY_ON);
     int mv = (sum * 49 + 40) / 80; // Average eight readings, nominal 4.9:1 divider.
     return mv >= 2500 && mv <= 4500 ? mv : 0;
 }

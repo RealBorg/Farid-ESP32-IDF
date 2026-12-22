@@ -1,4 +1,5 @@
 #include "controls.h"
+#include "ntp_client.h"
 #include "block.h"
 #include "driver/uart_vfs.h"
 #include <fcntl.h>
@@ -23,10 +24,35 @@ static mapping_t published;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
 static activity_t activity;
+// Only the winning live radio peer steers the clock. Other broadcasters
+// keep independent estimates so they can take over after expiry.
+static mapping_t radio_map, ip_map;
+static uint32_t generation, last_revision, last_peer;
+static source_t last_source;
+
+void remote_time(mapping_t m)
+{
+    portENTER_CRITICAL(&guard);
+    if (m.source == IP_TIME)
+        ip_map = m;
+    else if (!radio_map.source || radio_map.upstream == m.upstream ||
+             !fresh(radio_map, esp_timer_get_time()))
+        radio_map = m;
+    portEXIT_CRITICAL(&guard);
+}
+
 mapping_t receiver_status(activity_t *out)
 {
     portENTER_CRITICAL(&guard);
-    mapping_t m = published;
+    int64_t now = esp_timer_get_time();
+    mapping_t m = select_time(&published, &radio_map, &ip_map, now);
+    if (m.source != last_source || m.upstream != last_peer || m.revision != last_revision) {
+        last_source = m.source;
+        last_peer = m.upstream;
+        last_revision = m.revision;
+        generation++;
+    }
+    m.revision = generation;
     if (out)
         *out = activity;
     portEXIT_CRITICAL(&guard);
@@ -36,34 +62,129 @@ mapping_t snapshot(void)
 {
     return receiver_status(NULL);
 }
-static QueueHandle_t captures;
-static int64_t origin;
-static uint32_t per_us;
+
+static QueueHandle_t captures, radio_edges;
+static uint32_t per_us, anchor_count;
+static int64_t anchor_us;
 static bool aligned;
-static mcpwm_cap_channel_handle_t channel;
+static mcpwm_cap_channel_handle_t channel, dio;
 static atomic_bool paused, asleep;
+static int64_t last_edge_ns;
+static struct {
+    int64_t local, utc;
+} anchors[4];
+static unsigned edges;
 
-void receiver_pause(bool pause)
-{
-    paused = pause;
-    while (asleep != pause)
-        vTaskDelay(pdMS_TO_TICKS(20));
-}
-
-static void align_pps(void);
 static bool IRAM_ATTR capture(mcpwm_cap_channel_handle_t chan,
                               const mcpwm_capture_event_data_t *event, void *arg)
 {
     BaseType_t wake = pdFALSE;
-    xQueueSendFromISR(captures, &event->cap_value, &wake);
+    xQueueSendFromISR((QueueHandle_t)arg, &event->cap_value, &wake);
     return wake == pdTRUE;
 }
-static void start_pps(void)
+
+// Use a software capture solely to extend the wrapping peripheral counter.
+// Both external channels share this epoch, including the fractional tick.
+static int64_t edge_ns(uint32_t count)
 {
-    static StaticQueue_t storage;
-    static uint32_t counts[8];
-    captures = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts, &storage);
-    ESP_ERROR_CHECK(captures ? ESP_OK : ESP_ERR_NO_MEM);
+    return capture_ns(anchor_us, anchor_count, per_us, count, esp_timer_get_time());
+}
+
+void discard_radio_edges(void)
+{
+    xQueueReset(radio_edges);
+}
+
+int64_t radio_edge_ns(void)
+{
+    uint32_t count;
+    if (!aligned || !xQueueReceive(radio_edges, &count, 1))
+        return 0;
+    int64_t stamp = edge_ns(count);
+    if (uxQueueMessagesWaiting(radio_edges) ||
+        llabs(esp_timer_get_time() - stamp / 1000) > SECOND) {
+        discard_radio_edges();
+        return 0;
+    }
+    return stamp;
+}
+
+// Once a following PPS has been dated, interpolate the earlier DIO1 event
+// directly between raw captures. Never extrapolate across a missing PPS.
+int64_t pps_event_ns(int64_t event)
+{
+    int64_t a = 0, b = 0, utc = 0;
+    portENTER_CRITICAL(&guard);
+    for (unsigned i = 1; i < 4 && i < edges; i++) {
+        unsigned j = (edges - i - 1) % 4, k = (j + 1) % 4;
+        if (anchors[j].local <= event && event <= anchors[k].local &&
+            anchors[k].utc == anchors[j].utc + 1000000000LL) {
+            a = anchors[j].local;
+            b = anchors[k].local;
+            utc = anchors[j].utc;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&guard);
+    return interpolate_ns(a, b, utc, event);
+}
+
+static void align_capture(void)
+{
+    // Use DIO1 for the software latch even when no PPS receiver is fitted.
+    ESP_ERROR_CHECK(mcpwm_capture_channel_enable(dio));
+    for (int attempt = 0; attempt < 3; attempt++) {
+        discard_radio_edges();
+        int64_t before = esp_timer_get_time();
+        ESP_ERROR_CHECK(mcpwm_capture_channel_trigger_soft_catch(dio));
+        int64_t after = esp_timer_get_time();
+        if (!xQueueReceive(radio_edges, &anchor_count, pdMS_TO_TICKS(100)) || after - before > 100)
+            continue;
+        anchor_us = (before + after) / 2;
+        receiver.alignment_variance = (after - before) * (after - before) / 12.;
+        aligned = true;
+        if (channel) {
+            xQueueReset(captures);
+            ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
+        }
+        ESP_LOGI("pps", "capture %u ticks/us, alignment window %" PRId64 " us", (unsigned)per_us,
+                 after - before);
+        return;
+    }
+    ESP_LOGW("pps", "hardware capture alignment failed");
+}
+
+void receiver_pause(bool pause)
+{
+    if (pause) {
+        if (BOARD_GNSS) {
+            paused = true;
+            while (!asleep)
+                vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (aligned && channel)
+            ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
+        ESP_ERROR_CHECK(mcpwm_capture_channel_disable(dio));
+        aligned = false;
+        portENTER_CRITICAL(&guard);
+        radio_map = ip_map = (mapping_t){0};
+        edges = 0;
+        portEXIT_CRITICAL(&guard);
+    } else {
+        align_capture();
+        paused = false;
+        while (asleep)
+            vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void start_capture(void)
+{
+    static StaticQueue_t storage[2];
+    static uint32_t counts[2][8];
+    captures = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts[0], &storage[0]);
+    radio_edges = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts[1], &storage[1]);
+    ESP_ERROR_CHECK(captures && radio_edges ? ESP_OK : ESP_ERR_NO_MEM);
     mcpwm_cap_timer_handle_t timer;
     mcpwm_capture_timer_config_t cfg = {.group_id = 0, .clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT};
     ESP_ERROR_CHECK(mcpwm_new_capture_timer(&cfg, &timer));
@@ -71,46 +192,32 @@ static void start_pps(void)
     ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(timer, &hz));
     ESP_ERROR_CHECK(hz && hz % 1000000 == 0 ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
     per_us = hz / 1000000;
-    mcpwm_capture_channel_config_t input = {.gpio_num = 41, .prescale = 1, .flags.pos_edge = true};
-    ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &channel));
+    mcpwm_capture_channel_config_t input = {.gpio_num = 14, .prescale = 1, .flags.pos_edge = true};
     mcpwm_capture_event_callbacks_t callbacks = {.on_cap = capture};
-    ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, NULL));
+    ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &dio));
+    ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(dio, &callbacks, radio_edges));
+    if (BOARD_GNSS && settings.pps) {
+        input.gpio_num = 41;
+        ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &channel));
+        ESP_ERROR_CHECK(
+            mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, captures));
+    }
     ESP_ERROR_CHECK(mcpwm_capture_timer_enable(timer));
     ESP_ERROR_CHECK(mcpwm_capture_timer_start(timer));
-    align_pps();
+    align_capture();
 }
-static void align_pps(void)
-{
-    xQueueReset(captures);
-    ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
-    // Align capture time without disturbing the live receiver. Both clocks
-    // run from the board crystal. Keep power management/light sleep disabled.
-    int64_t before = esp_timer_get_time();
-    ESP_ERROR_CHECK(mcpwm_capture_channel_trigger_soft_catch(channel));
-    int64_t after = esp_timer_get_time();
-    uint32_t count;
-    if (!xQueueReceive(captures, &count, pdMS_TO_TICKS(100)) || after - before > 100) {
-        ESP_LOGW("pps", "alignment failed; continuing with NMEA");
-        ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
-        return;
-    }
-    // With no sub-window information model the alignment instant as uniform.
-    // This shared uncertainty cannot be averaged away with more PPS edges.
-    receiver.alignment_variance = (after - before) * (after - before) / 12.;
-    aligned = true;
-    origin = (before + after) / 2 - count / per_us;
-    ESP_LOGI("pps", "capture %" PRIu32 " Hz, alignment window %" PRId64 " us", hz, after - before);
-}
+
 static void drain_pps(void)
 {
     uint32_t count;
     while (xQueueReceive(captures, &count, 0)) {
-        // Pick the nearest counter wrap using task time. Scheduling latency
-        // cancels out; the hardware edge, not the task wakeup, defines phase.
-        int64_t now = esp_timer_get_time();
-        int64_t t = capture_us(origin, per_us, count, now);
-        if (now - t < 1500000 && t <= now + 100)
+        int64_t ns = edge_ns(count);
+        int64_t t = (ns + 500) / 1000, now = esp_timer_get_time();
+        if (now - t < 1500000 && t <= now + 100) {
             pulse(&receiver, t);
+            if (receiver.edge == t)
+                last_edge_ns = ns;
+        }
     }
 }
 
@@ -187,9 +294,6 @@ static void uart_task(void *arg)
     for (;;) {
         if (paused) {
             gpio_set_level(40, 0);
-            if (aligned)
-                ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
-            aligned = false;
             used = 0;
             memset(&pending, 0, sizeof pending);
             // The capture counter and esp_timer need a new alignment after sleep.
@@ -212,8 +316,6 @@ static void uart_task(void *arg)
             while (paused)
                 vTaskDelay(pdMS_TO_TICKS(20));
             uart_flush_input(UART_NUM_1);
-            if (settings.pps)
-                align_pps();
             gpio_set_level(40, 1);
             deadline = esp_timer_get_time() + 3500000;
             asleep = false;
@@ -262,8 +364,15 @@ static void uart_task(void *arg)
             block_add(&pending, line, used, tick, receiver.baud);
             bool changed = sentence(&receiver, line, used, tick);
             portENTER_CRITICAL(&guard);
-            if (changed)
+            if (changed) {
                 published = receiver.map;
+                if (published.source == PPS && receiver.paired == (last_edge_ns + 500) / 1000 &&
+                    (!edges || anchors[(edges - 1) % 4].local != last_edge_ns)) {
+                    anchors[edges % 4].local = last_edge_ns;
+                    anchors[edges % 4].utc = receiver.paired_epoch * 1000000000LL;
+                    edges++;
+                }
+            }
             activity = (activity_t){tick, receiver.signal, receiver.fixed ? receiver.gga_tick : 0};
             portEXIT_CRITICAL(&guard);
             incoming(line, used, tick);
@@ -282,6 +391,9 @@ static void uart_task(void *arg)
 }
 void receiver_start(void)
 {
+    start_capture();
+    if (!BOARD_GNSS)
+        return;
     receiver.baud = settings.baud;
     receiver.calibration = settings.calibration;
     // Preload output latches before enabling drivers to avoid a reset pulse.
@@ -300,8 +412,6 @@ void receiver_start(void)
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, 38, 39, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 4096, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_1, 1));
-    if (settings.pps)
-        start_pps();
 
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(uart_task, "gnss", 8192, NULL, 18, NULL, 1) == pdPASS
                         ? ESP_OK

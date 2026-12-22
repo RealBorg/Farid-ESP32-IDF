@@ -23,6 +23,8 @@ int64_t utc_at(mapping_t m, int64_t tick)
 }
 const char *clock_source(mapping_t m, int64_t now)
 {
+    if (m.source == RADIO_TIME || m.source == IP_TIME)
+        return !fresh(m, now) ? "HOLDOVER" : m.source == RADIO_TIME ? "LoRa" : "NTP";
     static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
     if (m.holdover || (m.source && now - m.tick > 2 * SECOND))
         return "HOLDOVER";
@@ -31,6 +33,8 @@ const char *clock_source(mapping_t m, int64_t now)
 
 bool fresh(mapping_t m, int64_t t)
 {
+    if (m.source == RADIO_TIME || m.source == IP_TIME)
+        return t >= m.tick && t <= m.valid_until;
     return m.source >= SIGNAL && (!m.holdover || m.uncertainty < 100000) && t >= m.tick &&
            t - m.tick <= 2 * SECOND;
 }

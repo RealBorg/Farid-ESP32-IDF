@@ -1,4 +1,5 @@
 #include "tx_power.h"
+#include "ntp_client.h"
 #include <math.h>
 #include "beacon.h"
 #include "farid.h"
@@ -27,6 +28,113 @@ static char messages[HISTORY][256];
 static unsigned count;
 static int rssi, snr;
 
+// The SX1262 drives a single DIO1 line for both completion events. Read
+// IRQ status to classify the latched edge, never timestamp the SPI poll.
+static ntp_peer_t peers[8];
+static int64_t previous_tx, previous_edge, next_slot;
+static uint32_t previous_revision, previous_ip;
+static bool timing_tx;
+static atomic_uint tx_edges, rx_edges, ntp_samples, ntp_sent, missed_edges;
+static int64_t last_edge, last_utc;
+
+static void record_edge(int64_t local, int64_t utc)
+{
+    portENTER_CRITICAL(&guard);
+    last_edge = local;
+    last_utc = utc;
+    portEXIT_CRITICAL(&guard);
+}
+
+static void receive_time(const uint8_t *frame, int64_t edge)
+{
+    if (!settings.ntp_listen || !edge || frame[0] != settings.lora_netid)
+        return;
+    uint32_t ip;
+    memcpy(&ip, frame + 2, 4);
+    ntp_peer_t *slot = peers;
+    for (unsigned i = 0; i < sizeof peers / sizeof *peers; i++) {
+        if (peers[i].ip == ip) {
+            slot = &peers[i];
+            break;
+        }
+        if (peers[i].previous_rx < slot->previous_rx)
+            slot = &peers[i];
+    }
+    ntp_peer_t candidate = slot->ip == ip ? *slot : (ntp_peer_t){0};
+    bool accepted =
+        radio_sample(&candidate, local_address(), settings.lora_netid, frame, RADIO_FRAME, edge);
+    if (candidate.previous_rx == edge)
+        *slot = candidate;
+    if (accepted) {
+        record_edge(candidate.local, candidate.utc);
+        ntp_samples++;
+        remote_time(candidate.map);
+    }
+}
+
+static bool scheduled(packet_t *p)
+{
+    unsigned seconds = settings.ntp_broadcast;
+    if (!seconds)
+        return false;
+    int64_t now = esp_timer_get_time();
+    if (previous_edge) {
+        int64_t precise = pps_event_ns(previous_edge);
+        if (precise) {
+            previous_tx = precise;
+            record_edge(previous_edge, precise);
+            previous_edge = 0;
+        }
+    }
+    mapping_t m = snapshot();
+    uint32_t ip = local_address();
+    if (!ip || m.source == RADIO_TIME || !strcmp(ntp_reference(&m, now), "LCL")) {
+        previous_tx = previous_edge = next_slot = 0;
+        return false;
+    }
+    int64_t air = frame_airtime_us(settings.lora_sf, settings.lora_bw, settings.lora_cr);
+    int64_t interval = seconds * SECOND;
+    if (air + 100000 >= interval)
+        return false;
+    // Spread four consecutive IPv4 hosts evenly across the UTC interval.
+    uint8_t octets[4];
+    memcpy(octets, &ip, 4);
+    int64_t phase = (octets[3] % 4) * interval / 4;
+    int64_t utc = utc_at(m, now);
+    int64_t slot = (utc - phase) / interval * interval + phase;
+    if (slot == next_slot || utc - slot > 100000)
+        return false;
+    next_slot = slot;
+    if (previous_revision != m.revision || previous_ip != ip)
+        previous_tx = previous_edge = 0;
+    previous_revision = m.revision;
+    previous_ip = ip;
+    p->size = RADIO_FRAME;
+    p->dbm = settings.lora_pwr;
+    return broadcast_frame(p->bytes, ip, settings.lora_netid, m, now, (utc + air) * 1000,
+                           previous_tx, seconds);
+}
+
+static void complete_time(int64_t edge)
+{
+    mapping_t m = snapshot();
+    previous_edge = previous_tx = 0;
+    if (!edge || m.revision != previous_revision)
+        return;
+    int64_t us = edge / 1000;
+    previous_tx = utc_at(m, us) * 1000 + edge % 1000;
+    if (m.source == PPS)
+        previous_edge = edge;
+    record_edge(edge, previous_tx);
+    ntp_sent++;
+}
+
+static void fem(unsigned pin, int level)
+{
+    if (BOARD_FEM)
+        gpio_set_level(pin, level);
+}
+
 static bool transfer(const uint8_t *cmd, int size, uint8_t *out, int count)
 {
     int64_t deadline = esp_timer_get_time() + 250000;
@@ -52,10 +160,11 @@ static bool transfer(const uint8_t *cmd, int size, uint8_t *out, int count)
     } while (0)
 static bool receive(void)
 {
-    gpio_set_level(5, 0);
+    fem(5, 0);
     CMD(0x80, 0);
     CMD(0x8c, 0, 8, 0, 255, 1, 0);
     CMD(2, 255, 255);
+    discard_radio_edges();
     CMD(0x82, 255, 255, 255);
     return true;
 }
@@ -83,7 +192,7 @@ static bool init(void)
     uint32_t freq = carrier_word(settings.lora_channel);
     CMD(0x86, freq >> 24, freq >> 16, freq >> 8, freq);
     CMD(8, 2, 0x63, 2, 0x63, 0, 0, 0, 0);
-    gpio_set_level(2, 1);
+    fem(2, 1);
     return receive();
 }
 static bool transmit_packet(packet_t *p)
@@ -103,12 +212,13 @@ static bool transmit_packet(packet_t *p)
     if (!transfer(bytes, p->size + 2, NULL, 0))
         return false;
     CMD(2, 255, 255);
-    gpio_set_level(5, 1);
+    fem(5, 1);
     // SX1262 BW500 modulation workaround (TxModulation bit 2).
     if (!transfer((uint8_t[]){0x1d, 8, 0x89, 0}, 4, &value, 1))
         return false;
     CMD(0x0d, 8, 0x89, settings.lora_bw == 2 ? value & ~4 : value | 4);
     // Allow a full 255-byte SF12/BW125 CR4/8 frame (about 14 seconds).
+    discard_radio_edges();
     CMD(0x83, 0x13, 0x88, 0);
     return true;
 }
@@ -117,8 +227,23 @@ static bool poll_radio(bool *busy)
     uint8_t irq[2], info[2], data[255], stats[3];
     if (!transfer((uint8_t[]){0x12, 0}, 2, irq, 2))
         return false;
+    bool done = *busy ? (irq[1] & 1) : (irq[1] & 2);
+    // Error and timeout IRQs also raise DIO1. Consume their edges too.
+    int64_t edge = gpio_get_level(14) ? radio_edge_ns() : 0;
+    if (!done)
+        edge = 0;
+    if (done && !edge)
+        missed_edges++;
+    if (edge) {
+        if (*busy)
+            tx_edges++;
+        else
+            rx_edges++;
+    }
     CMD(2, 255, 255);
     if (*busy) {
+        if (timing_tx)
+            complete_time(edge);
         if (irq[1] & 1)
             sent++;
         else
@@ -136,6 +261,12 @@ static bool poll_radio(bool *busy)
         !transfer((uint8_t[]){0x1e, info[1], 0}, 3, data, info[0]) ||
         !transfer((uint8_t[]){0x14, 0}, 2, stats, 3))
         return false;
+    if (info[0] == RADIO_FRAME && data[1] == 123 && data[6] == 255 && data[7] == 255 &&
+        data[8] == 255 && data[9] == 255) {
+        receive_time(data, edge);
+        received++;
+        return true;
+    }
     char text[256] = {0};
     int j = 0;
     for (int i = info[0] >= 4 && data[3] == 0x11 ? 4 : 0; i < info[0]; i++)
@@ -169,20 +300,24 @@ static void task(void *arg)
         if (!busy && paused) {
             transfer((uint8_t[]){0x80, 0}, 2, NULL, 0);
             transfer((uint8_t[]){0x84, 0}, 2, NULL, 0);
-            gpio_set_level(5, 0);
-            gpio_set_level(2, 0);
-            gpio_set_level(7, 0);
+            fem(5, 0);
+            fem(2, 0);
+            fem(7, 0);
             xQueueReset(outbox);
+            memset(peers, 0, sizeof peers);
+            previous_tx = previous_edge = next_slot = 0;
             asleep = true;
             while (paused)
                 vTaskDelay(pdMS_TO_TICKS(20));
-            gpio_set_level(7, 1);
+            fem(7, 1);
             online = init();
             asleep = false;
             continue;
         }
         packet_t packet;
-        if (!busy && xQueueReceive(outbox, &packet, 0)) {
+        if (!busy)
+            timing_tx = scheduled(&packet);
+        if (!busy && (timing_tx || xQueueReceive(outbox, &packet, 0))) {
             if (!transmit_packet(&packet))
                 break;
             power_dbm = packet.dbm;
@@ -192,21 +327,22 @@ static void task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     online = false;
-    gpio_set_level(5, 0);
-    gpio_set_level(2, 0);
+    fem(5, 0);
+    fem(2, 0);
     note("SX1262 unavailable");
-    gpio_set_level(7, 0);
+    fem(7, 0);
     running = false;
     vTaskDelete(NULL);
 }
 void radio_start(void)
 {
-    gpio_config_t outputs = {.pin_bit_mask = (1ULL << 2) | (1ULL << 5) | (1ULL << 7) | (1ULL << 12),
-                             .mode = GPIO_MODE_OUTPUT};
+    gpio_config_t outputs = {
+        .pin_bit_mask = (BOARD_FEM ? (1ULL << 2) | (1ULL << 5) | (1ULL << 7) : 0) | (1ULL << 12),
+        .mode = GPIO_MODE_OUTPUT};
     gpio_config(&outputs);
-    gpio_set_level(7, 1);
+    fem(7, 1);
     gpio_set_direction(13, GPIO_MODE_INPUT);
-    gpio_set_direction(14, GPIO_MODE_INPUT);
+    // GPIO14 is already configured by the MCPWM capture driver.
     spi_bus_config_t bus = {.mosi_io_num = 10,
                             .miso_io_num = 11,
                             .sclk_io_num = 9,
@@ -219,9 +355,9 @@ void radio_start(void)
     outbox = xQueueCreate(1, sizeof(packet_t));
     if (!outbox || spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) ||
         spi_bus_add_device(SPI2_HOST, &dev, &spi) ||
-        xTaskCreate(task, "radio", 5120, NULL, 4, NULL) != pdPASS) {
+        xTaskCreate(task, "radio", 8192, NULL, 4, NULL) != pdPASS) {
         running = false;
-        gpio_set_level(7, 0);
+        fem(7, 0);
         note("SPI unavailable");
     }
 }
@@ -295,6 +431,7 @@ void radio_data(cJSON *o, bool stats)
     }
     portENTER_CRITICAL(&guard);
     int db = rssi, noise = snr;
+    int64_t edge = last_edge, utc = last_utc;
     portEXIT_CRITICAL(&guard);
     cJSON_AddBoolToObject(o, "online", online);
     cJSON_AddBoolToObject(o, "tx_enabled", online);
@@ -309,6 +446,18 @@ void radio_data(cJSON *o, bool stats)
     snprintf(profile, sizeof profile, "%d MHz SF%d BW%d 4/%d", 850 + settings.lora_channel,
              settings.lora_sf, 125 << settings.lora_bw, 4 + settings.lora_cr);
     cJSON_AddStringToObject(o, "profile", profile);
+    cJSON_AddNumberToObject(o, "ntp_broadcast", settings.ntp_broadcast);
+    cJSON_AddBoolToObject(o, "ntp_listen", settings.ntp_listen);
+    cJSON_AddNumberToObject(o, "ntp_sent", ntp_sent);
+    cJSON_AddNumberToObject(o, "ntp_samples", ntp_samples);
+    cJSON_AddNumberToObject(o, "tx_edges", tx_edges);
+    cJSON_AddNumberToObject(o, "rx_edges", rx_edges);
+    cJSON_AddNumberToObject(o, "missed_edges", missed_edges);
+    if (edge) {
+        cJSON_AddNumberToObject(o, "event_ns", edge);
+        cJSON_AddNumberToObject(o, "event_utc_s", utc / NTP_NS);
+        cJSON_AddNumberToObject(o, "event_utc_ns", utc % NTP_NS);
+    }
     cJSON_AddNumberToObject(o, "beacon_interval", settings.beacon_interval);
     cJSON_AddNumberToObject(o, "address", settings.lora_addr);
     cJSON_AddNumberToObject(o, "netid", settings.lora_netid);

@@ -49,6 +49,10 @@ static int usb_serial_jtag_read_bytes(char *p, size_t n, int wait)
 }
 #include "settings.c"
 #undef write
+#define UART_NUM_0 0
+#define uart_driver_install(...) 0
+#define uart_vfs_dev_use_driver(n) ((void)0)
+#define uart_read_bytes(id, p, n, ms) usb_serial_jtag_read_bytes(p, n, ms)
 #include "usb.c"
 
 char *download_clockstate(void)
@@ -87,6 +91,8 @@ void reboot_request(void (*accepted)(void))
     load_settings();
     assert(settings.baud == 115200 && settings.lora_channel == 18);
     assert(settings.home_set && settings.home_latitude == 48.2 && settings.home_longitude == -16.3);
+    assert(settings.ntp_broadcast == 16 && settings.ntp_listen);
+    assert(!strcmp(settings.ntp_server, "ntp.example.org"));
     assert(writes == 2);
     mapping_t m = {.baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123};
     save_clock(m);

@@ -13,3 +13,5 @@ __pycache__/
 
 /*.json
 !/example.json
+!/partitions-v3.csv
+!/example-v3.json

@@ -1,0 +1,5 @@
+# Name, Type, SubType, Offset, Size
+nvs,data,nvs,,0x6000
+phy_init,data,phy,,0x1000
+factory,app,factory,,1500K
+tracks,data,littlefs,0x187000,6M

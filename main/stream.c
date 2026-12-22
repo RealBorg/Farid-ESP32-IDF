@@ -49,7 +49,7 @@ void publish_block(const block_t *b)
     if (nav.quality)
         last_fix = nav;
     xSemaphoreGive(lock);
-    if (nav.quality && m.source >= FIX && m.tick == nav.tick)
+    if (nav.quality && (m.source == FIX || m.source == PPS) && m.tick == nav.tick)
         track_record(nav, m.utc / SECOND);
 }
 
@@ -106,6 +106,9 @@ static void worker(void *arg)
 void stream_init(void)
 {
     lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(lock ? ESP_OK : ESP_ERR_NO_MEM);
+    if (!BOARD_GNSS)
+        return;
     queue = xQueueCreate(32, sizeof(record_t));
     ESP_ERROR_CHECK(lock && queue && xTaskCreate(worker, "nmea_tcp", 5120, NULL, 5, NULL) == pdPASS
                         ? ESP_OK

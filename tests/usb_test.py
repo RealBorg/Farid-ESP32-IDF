@@ -14,7 +14,7 @@ cjson = Path(os.environ["IDF_PATH"]).resolve() / "components/json/cJSON"
 def build():
     for name in ("freertos/FreeRTOS.h", "freertos/task.h", "esp_log.h", "esp_rom_crc.h",
                  "driver/usb_serial_jtag.h", "driver/usb_serial_jtag_vfs.h", "esp_timer.h",
-                 "lwip/inet.h"):
+                 "driver/uart.h", "driver/uart_vfs.h", "lwip/inet.h"):
         Path(name).parent.mkdir(exist_ok=True)
         Path(name).touch()
     Path("esp_netif.h").write_text("""
@@ -25,7 +25,8 @@ typedef struct { ip4_t ip, netmask, gw; } esp_netif_ip_info_t;
 typedef struct { struct {int type; union {ip4_t ip4;} u_addr;} ip; } esp_netif_dns_info_t;
 #define esp_netif_str_to_ip4(s,p) (inet_pton(AF_INET,s,p)!=1)
 """)
-    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+    flags = ["-DCONFIG_FARID_V3"] if os.getenv("V3") else []
+    subprocess.run(["cc", *flags, "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                     "-I.", "-I", root / "main", "-I", root / "components/timing/include",
                     "-I", cjson, root / "tests/usb_host.c", root / "main/track_file.c",
                     cjson / "cJSON.c", "-lz", "-lm", "-o", "device"], check=True)
@@ -56,11 +57,16 @@ with tempfile.TemporaryDirectory() as tmp:
             assert cli("cat", "config.json") == template.ljust(4096)
             valid = template.replace(b'"latitude": 0', b'"latitude": 48.2').replace(
                 b'"longitude": 0', b'"longitude": -16.3')
+            valid = valid.replace(b'"ntp_server": ""', b'"ntp_server": "ntp.example.org"')
+            valid = valid.replace(b'"ntp_broadcast": 0', b'"ntp_broadcast": 16')
+            valid = valid.replace(b'"ntp_listen": 0', b'"ntp_listen": 1')
             Path("local/config.json").write_bytes(valid)
             cli("cp", "local/config.json", ":")
             cli("cp", "local/config.json", ":")
             assert cli("ls") == b"config.json\nnav_track.csv\n"
-            for bad in (valid.replace(b'48.2', b'91'), valid.replace(b'"longitude"', b'"missing"'),
+            for bad in (valid.replace(b'"ntp_broadcast": 16', b'"ntp_broadcast": -1'),
+                        valid.replace(b'"ntp_listen": 1', b'"ntp_listen": 2'),
+                        valid.replace(b'48.2', b'91'), valid.replace(b'"longitude"', b'"missing"'),
                         b"{}", b"{" * 300, valid.replace(b'"sf": 7', b'"sf": 13'),
                         valid.replace(b'"pps": 1', b'"pps": 1,"pps": 0')):
                 Path("bad.json").write_bytes(bad)
