@@ -53,7 +53,7 @@ uint32_t dispersion_fixed(const mapping_t *m, int64_t tick)
     double dispersion =
         m->uncertainty + ceil(3 * seconds * sqrt(sigma * sigma + m->walk * seconds / 3));
     if (m->satellite && m->source != PPS && tick >= m->tick && tick - m->tick <= 2 * SECOND &&
-        m->nmea_error && (!m->nmea_ready || llabs(m->nmea_residual) <= SECOND / 4))
+        m->nmea_error)
         dispersion = fmin(dispersion, m->nmea_error);
     return (uint32_t)fmin(UINT32_MAX, ceil(dispersion * 65536 / SECOND));
 }

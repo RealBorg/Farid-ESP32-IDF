@@ -192,7 +192,10 @@ const char *clock_kind(const mapping_t *m)
 {
     if (!m->source)
         return "none";
-    return m->source == RADIO_TIME ? "lora" : m->source == IP_TIME ? "ntp" : "gnss";
+    return m->source == RADIO_TIME ? "lora"
+           : m->source == IP_TIME  ? "ntp"
+           : m->source == PPS      ? "pps"
+                                   : "nmea";
 }
 
 uint64_t root_distance_us(const mapping_t *m, int64_t tick)
@@ -228,9 +231,33 @@ static unsigned best(const clock_bank_t *b, unsigned start, unsigned incumbent)
 
 void select_clocks(clock_bank_t *bank, int64_t now)
 {
-    bank->now = now;
+    bank->ranked_at = bank->now = now;
     bank->radio = best(bank, RADIO_SLOT, bank->radio);
-    bank->selected = best(bank, GNSS_SLOT, bank->selected);
+    bank->selected = best(bank, PPS_SLOT, bank->selected);
     if (bank->selected >= RADIO_SLOT)
         bank->radio = bank->selected;
+}
+
+// Local-only consumers include navigation and the LoRa transmitter.
+unsigned local_slot(const clock_bank_t *b, int64_t now)
+{
+    const mapping_t *p = &b->clocks[PPS_SLOT], *s = &b->clocks[NMEA_SLOT];
+    if (fresh(*p, now))
+        return PPS_SLOT;
+    if (fresh(*s, now))
+        return NMEA_SLOT;
+    return p->tick > s->tick ? PPS_SLOT : NMEA_SLOT;
+}
+
+// Called by producers and periodic housekeeping, never by a reader.
+void maintain_clocks(clock_bank_t *b, int64_t now)
+{
+    unsigned mask = 0;
+    for (unsigned i = 0; i < CLOCK_COUNT; i++)
+        if (fresh(b->clocks[i], now))
+            mask |= 1U << i;
+    if (!b->ranked_at || now - b->ranked_at >= 60 * SECOND || mask != b->live_mask ||
+        (!mask && !b->clocks[b->selected].source && b->clocks[NMEA_SLOT].source))
+        select_clocks(b, now);
+    b->live_mask = mask;
 }

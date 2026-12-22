@@ -101,7 +101,7 @@ void reboot_request(void (*accepted)(void))
     load_settings();
     receiver_t r = {.baud = 115200};
     restore_clock(&r);
-    assert(r.delay == 1234 && r.initial_ppm == -0.123);
+    assert(r.delay == 1234 && r.serial_delay == 1234 && r.initial_ppm == -0.123);
     accepted();
     _exit(0);
 }

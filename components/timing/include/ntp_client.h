@@ -24,12 +24,21 @@ int64_t frame_airtime_us(unsigned sf, unsigned bw, unsigned cr);
 int64_t capture_ns(int64_t anchor, uint32_t base, uint32_t per_us, uint32_t count, int64_t now);
 int64_t interpolate_ns(int64_t a, int64_t b, int64_t epoch, int64_t event);
 
-enum { GNSS_SLOT, IP_SLOT, RADIO_SLOT, RADIO_PEERS = 8, CLOCK_COUNT = RADIO_SLOT + RADIO_PEERS };
+enum {
+    PPS_SLOT,
+    NMEA_SLOT,
+    IP_SLOT,
+    RADIO_SLOT,
+    RADIO_PEERS = 8,
+    CLOCK_COUNT = RADIO_SLOT + RADIO_PEERS
+};
 typedef struct {
     mapping_t clocks[CLOCK_COUNT];
-    unsigned selected, radio;
-    int64_t now;
+    unsigned selected, radio, live_mask;
+    int64_t now, ranked_at;
 } clock_bank_t;
 uint64_t root_distance_us(const mapping_t *m, int64_t tick);
+unsigned local_slot(const clock_bank_t *bank, int64_t now);
+void maintain_clocks(clock_bank_t *bank, int64_t now);
 void select_clocks(clock_bank_t *bank, int64_t now);
 const char *clock_kind(const mapping_t *m);

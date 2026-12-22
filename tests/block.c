@@ -36,7 +36,7 @@ int main(void)
         sentence(&r, line, n, tick);
     }
     block_finish(&b);
-    assert(!strcmp(ntp_reference(&r.map, b.end), "NMEA"));
+    assert(!strcmp(ntp_reference(&r.nmea_map, b.end), "NMEA"));
     assert(b.complete && b.count == 18 && !b.truncated);
     assert(b.start == SECOND - (int64_t)(strlen(sample[0])+2)*10000000/115200);
     assert(b.end == SECOND + 98000);

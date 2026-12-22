@@ -160,6 +160,7 @@ void app_main(void)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(500));
         xSemaphoreTake(housekeeping, portMAX_DELAY);
+        clock_housekeeping();
         if (network)
             network_poll();
         int64_t now = esp_timer_get_time();

@@ -21,7 +21,7 @@
 #include <string.h>
 
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
-static mapping_t published;
+static mapping_t selected;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
 static activity_t activity;
@@ -32,20 +32,69 @@ static SemaphoreHandle_t bank_lock;
 static uint32_t generation, last_revision, last_peer;
 static source_t last_source;
 
+// Caller owns bank_lock. Keep only the selected value on the packet path.
+static void publish_selection(void)
+{
+    unsigned previous_mask = bank.live_mask;
+    maintain_clocks(&bank, esp_timer_get_time());
+    mapping_t m = bank.clocks[bank.selected];
+    if (((previous_mask ^ bank.live_mask) & (1U << bank.selected)) || m.source != last_source ||
+        m.upstream != last_peer || m.revision != last_revision) {
+        last_source = m.source;
+        last_peer = m.upstream;
+        last_revision = m.revision;
+        generation++;
+    }
+    m.revision = generation;
+    portENTER_CRITICAL(&guard);
+    selected = m;
+    portEXIT_CRITICAL(&guard);
+}
+
+void clock_housekeeping(void)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    publish_selection();
+    xSemaphoreGive(bank_lock);
+}
+
+static void publish_local(void)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    if (bank.clocks[PPS_SLOT].revision != receiver.pulse_map.revision ||
+        bank.clocks[NMEA_SLOT].revision != receiver.nmea_map.revision)
+        bank.ranked_at = 0;
+    bank.clocks[PPS_SLOT] = receiver.pulse_map;
+    bank.clocks[NMEA_SLOT] = receiver.nmea_map;
+    publish_selection();
+    xSemaphoreGive(bank_lock);
+}
+
 void remote_time(unsigned slot, mapping_t m)
 {
     if (slot < IP_SLOT || slot >= CLOCK_COUNT)
         return;
     xSemaphoreTake(bank_lock, portMAX_DELAY);
+    if (bank.clocks[slot].upstream != m.upstream || bank.clocks[slot].revision != m.revision)
+        bank.ranked_at = 0;
     bank.clocks[slot] = m;
+    publish_selection();
     xSemaphoreGive(bank_lock);
+}
+
+mapping_t nmea_snapshot(void)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    mapping_t m = bank.clocks[NMEA_SLOT];
+    xSemaphoreGive(bank_lock);
+    return m;
 }
 
 mapping_t gnss_snapshot(void)
 {
-    portENTER_CRITICAL(&guard);
-    mapping_t m = published;
-    portEXIT_CRITICAL(&guard);
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    mapping_t m = bank.clocks[local_slot(&bank, esp_timer_get_time())];
+    xSemaphoreGive(bank_lock);
     return m;
 }
 
@@ -64,25 +113,18 @@ mapping_t broadcast_snapshot(void)
 
 mapping_t clock_snapshot(clock_bank_t *copy, activity_t *out)
 {
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    if (copy)
+        xSemaphoreTake(bank_lock, portMAX_DELAY);
     portENTER_CRITICAL(&guard);
-    bank.clocks[GNSS_SLOT] = published;
+    mapping_t m = selected;
     if (out)
         *out = activity;
-    int64_t now = esp_timer_get_time();
     portEXIT_CRITICAL(&guard);
-    select_clocks(&bank, now);
-    mapping_t m = bank.clocks[bank.selected];
-    if (m.source != last_source || m.upstream != last_peer || m.revision != last_revision) {
-        last_source = m.source;
-        last_peer = m.upstream;
-        last_revision = m.revision;
-        generation++;
-    }
-    m.revision = generation;
-    if (copy)
+    if (copy) {
         *copy = bank;
-    xSemaphoreGive(bank_lock);
+        copy->now = esp_timer_get_time();
+        xSemaphoreGive(bank_lock);
+    }
     return m;
 }
 
@@ -202,6 +244,7 @@ void receiver_pause(bool pause)
         xSemaphoreTake(bank_lock, portMAX_DELAY);
         memset(&bank, 0, sizeof bank);
         generation++;
+        publish_selection();
         xSemaphoreGive(bank_lock);
         portENTER_CRITICAL(&guard);
         edges = 0;
@@ -274,10 +317,8 @@ static void tune(unsigned baud)
     ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, baud));
     uart_flush_input(UART_NUM_1);
     receiver.baud = baud;
-    receiver.map.baud = baud;
-    portENTER_CRITICAL(&guard);
-    published = receiver.map;
-    portEXIT_CRITICAL(&guard);
+    receiver.nmea_map.baud = baud;
+    publish_local();
     note("Listening at %u", baud);
 }
 
@@ -308,7 +349,9 @@ static void finish_block(void)
     if (!pending.nav.tick)
         return;
     block_finish(&pending);
-    publish_block(&pending);
+    // Use the block's own validated calendar label. A still-fresh PPS
+    // estimate can belong to the preceding block during signal loss.
+    publish_block(&pending, receiver.processed_tick == pending.nav.tick ? receiver.date : 0);
     pending.nav.tick = 0;
 }
 
@@ -334,18 +377,19 @@ static void uart_task(void *arg)
             memset(&pending, 0, sizeof pending);
             // The capture counter and esp_timer need a new alignment after sleep.
             int baud = receiver.baud;
-            uint32_t revision = receiver.map.revision;
+            uint32_t revision = receiver.nmea_map.revision;
             double delay = receiver.delay;
+            int serial_delay = receiver.serial_delay;
             double ppm = receiver.cal_tick ? receiver.pps.rate : receiver.initial_ppm;
             memset(&receiver, 0, sizeof receiver);
-            receiver.map.revision = revision + 1;
-            receiver.map.baud = receiver.baud = baud;
+            receiver.nmea_map.revision = revision + 1;
+            receiver.nmea_map.baud = receiver.baud = baud;
             receiver.bias = CONFIG_FARID_BIAS_MS * 1000;
             receiver.calibration = settings.calibration;
             receiver.initial_ppm = ppm;
             receiver.delay = delay;
+            receiver.serial_delay = serial_delay;
             portENTER_CRITICAL(&guard);
-            published = receiver.map;
             activity = (activity_t){0};
             portEXIT_CRITICAL(&guard);
             asleep = true;
@@ -398,11 +442,16 @@ static void uart_task(void *arg)
             if (!memcmp(line, "$GNGGA,", 7))
                 finish_block();
             block_add(&pending, line, used, tick, receiver.baud);
-            bool changed = sentence(&receiver, line, used, tick);
+            int64_t before = receiver.processed_tick;
+            sentence(&receiver, line, used, tick);
+            bool changed = before != receiver.processed_tick;
+            if (changed)
+                publish_local();
             portENTER_CRITICAL(&guard);
             if (changed) {
-                published = receiver.map;
-                if (published.source == PPS && receiver.paired == (last_edge_ns + 500) / 1000 &&
+                if (receiver.pulse_map.pps_tick &&
+                    receiver.pulse_map.tick == receiver.processed_tick &&
+                    receiver.paired == (last_edge_ns + 500) / 1000 &&
                     (!edges || anchors[(edges - 1) % 4].local != last_edge_ns)) {
                     anchors[edges % 4].local = last_edge_ns;
                     anchors[edges % 4].utc = receiver.paired_epoch * 1000000000LL;
@@ -417,7 +466,7 @@ static void uart_task(void *arg)
             used = 0;
         }
         if (now - logged >= 10 * SECOND) {
-            mapping_t m = receiver.map;
+            mapping_t m = gnss_snapshot();
             ESP_LOGI("gnss", "source %d fresh %d pairs %u utc_us %" PRId64 " uncertainty %d us",
                      m.source, fresh(m, now), (unsigned)m.pairs,
                      m.source ? utc_at(m, now) : INT64_C(0), (int)m.uncertainty);

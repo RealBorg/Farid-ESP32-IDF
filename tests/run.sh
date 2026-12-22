@@ -6,6 +6,11 @@ trap 'rm -rf "$tmp"' EXIT
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
   tests/test.c components/timing/*.c -lm -o "$tmp/test"
 "$tmp/test"
+if [ "${LONG_TEST:-0}" = 1 ]; then
+    cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
+      tests/long_rate.c components/timing/*.c -lm -o "$tmp/long_rate"
+    "$tmp/long_rate"
+fi
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
   tests/client.c components/timing/*.c -lm -o "$tmp/client"
 "$tmp/client"

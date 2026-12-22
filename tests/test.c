@@ -18,37 +18,37 @@ static bool feed(receiver_t *r, const char *s, int64_t t)
 static void acquisition(void)
 {
     receiver_t r = {.bias = 45000};
-    assert(!fresh(r.map, 0));
+    assert(!fresh(r.nmea_map, 0));
     assert(!feed(&r, "GNZDA,000000,31,02,2026", 1));
     assert(!feed(&r, "GNRMC,000000,V,,,,,,,290225,,,N", 1));
     assert(!sentence(&r, "$GPGSV,1,1,01,01,44,132,27,1*00",
                      strlen("$GPGSV,1,1,01,01,44,132,27,1*00"), 1));
     assert(feed(&r, "GNRMC,000000,V,,,,,,,010120,,,N", 1000));
     assert(feed(&r, "GNGGA,000001.000,,,,,0,00,99.9,,,,,,", 2000));
-    assert(!r.map.source);
+    assert(!r.nmea_map.source);
     assert(feed(&r, "GNRMC,000001,V,,,,,,,010120,,,N", 3000));
-    assert(r.map.source == COARSE && !fresh(r.map, 3000));
+    assert(r.nmea_map.source == COARSE && !fresh(r.nmea_map, 3000));
     assert(feed(&r, "GNGGA,000002.000,,,,,0,00,99.9,,,,,,", 1002000));
     assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", 1002500));
     assert(feed(&r, "GNZDA,000002,01,01,2020", 1003000));
-    assert(r.map.source == SIGNAL && r.map.wire == 43750);
-    assert(r.map.utc == 1577836802LL * SECOND + 43750);
-    assert(fresh(r.map, 3002000) && !fresh(r.map, 3002001));
+    assert(r.nmea_map.source == SIGNAL && r.nmea_map.wire == 43750);
+    assert(r.nmea_map.utc == 1577836802LL * SECOND + 43750);
+    assert(fresh(r.nmea_map, 3002000) && !fresh(r.nmea_map, 3002001));
     assert(feed(&r, "GNGGA,000003.000,,,,,1,05,1.0,,,,,,", 2002000));
     assert(feed(&r, "GPGSV,1,1,01,01,44,132,,1", 2002500));
     assert(feed(&r, "GNZDA,000003,01,01,2020", 2003000));
-    assert(!strcmp(ntp_reference(&r.map, 2003000), "LCL") && r.map.tick == 1002000);
+    assert(!strcmp(ntp_reference(&r.nmea_map, 2003000), "LCL") && r.nmea_map.tick == 1002000);
     assert(feed(&r, "GNGGA,000019.000,,,,,0,00,99.9,,,,,,", 18002000));
     assert(feed(&r, "GNZDA,000019,01,01,2020", 18003000));
-    assert(!fresh(r.map, 18004000));
+    assert(!fresh(r.nmea_map, 18004000));
 }
 static void configured_uart(void)
 {
     receiver_t r = {.baud = 115200, .calibration = -1200};
     assert(feed(&r, "GNGGA,000002.000,,,,,0,00,99.9,,,,,,", 1002000));
     assert(feed(&r, "GNZDA,000002,01,01,2020", 1003000));
-    assert(r.map.wire == 3645);
-    assert(r.map.utc == 1577836802LL * SECOND + 3645 - 1200);
+    assert(r.nmea_map.wire == 3645);
+    assert(r.nmea_map.utc == 1577836802LL * SECOND + 3645 - 1200);
 }
 static void lock(void)
 {
@@ -64,12 +64,35 @@ static void lock(void)
         snprintf(buf, sizeof buf, "GNZDA,00000%d,29,02,2024", i);
         assert(feed(&r, buf, edge + 300000));
         assert(feed(&r, buf, edge + 310000));
-        assert(r.map.source == (i == 3 || i == 4 ? PPS : COARSE));
+        assert(r.pulse_map.samples == (i < 3 ? 0 : i == 3 ? 1 : 2));
         if (i == 3)
-            assert(r.map.calibrated && r.map.pairs == 3);
+            assert(r.pulse_map.calibrated && r.pulse_map.pairs == 3);
     }
-    assert(r.map.pairs == 0 && r.map.calibrated);
-    assert(llabs(utc_at(r.map, 6 * SECOND) - (1709164805LL * SECOND)) < 500);
+    assert(r.pulse_map.pairs == 0 && r.pulse_map.calibrated);
+    assert(llabs(utc_at(r.pulse_map, 6 * SECOND) - 1709164805LL * SECOND) < 500);
+}
+
+static void concurrent(void)
+{
+    receiver_t r = {.bias = 45000, .baud = 115200};
+    for (int i = 1; i <= 30; i++) {
+        int64_t edge = i * SECOND;
+        if (i < 10 || i >= 20)
+            pulse(&r, edge);
+        char buf[128];
+        snprintf(buf, sizeof buf, "GNGGA,0000%02d.000,4800,N,01600,E,1,08,1.0,12,M,,M,,", i);
+        assert(feed(&r, buf, edge + 80000));
+        assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", edge + 90000));
+        snprintf(buf, sizeof buf, "GNZDA,0000%02d,29,02,2024", i);
+        assert(feed(&r, buf, edge + 100000));
+        assert(feed(&r, buf, edge + 110000));
+        assert(r.nmea_map.samples == (unsigned)i && r.nmea_map.baseline_us == (i - 1) * SECOND);
+        assert(r.nmea_map.latency == 0 && r.nmea_map.source == FIX);
+        if (i == 16)
+            assert(!fresh(r.pulse_map, edge) && fresh(r.nmea_map, edge + 100000));
+    }
+    assert(r.pulse_map.revision == 2 && r.nmea_map.revision == 1);
+    assert(r.pulse_map.latency > 70000 && r.nmea_map.utc - r.pulse_map.utc < -70000);
 }
 static void filter(void)
 {
@@ -77,10 +100,10 @@ static void filter(void)
     for (int i = 1; i <= 1800; i++) {
         discipline(&r, (1700000000LL + i) * SECOND + i * 12, i * SECOND, SIGNAL);
         if (i == 1)
-            assert(r.map.uncertainty >= 45000);
+            assert(r.nmea_map.uncertainty >= 45000);
     }
-    assert(abs(r.map.ppb - 12000) < 1000);
-    assert(r.map.uncertainty >= 45000 && r.map.uncertainty < 46000);
+    assert(abs(r.nmea_map.ppb - 12000) < 1000);
+    assert(r.nmea_map.uncertainty >= 45000 && r.nmea_map.uncertainty < 46000);
     for (int i = 1; i <= 100; i++)
         calibrate(&r, 30000, i * SECOND);
     calibrate(&r, -50000, 101 * SECOND);
@@ -95,125 +118,37 @@ static void discontinuity(void)
     int64_t start = 1797766271LL * SECOND;
     discipline(&r, start - 938817, SECOND, SIGNAL);
     discipline(&r, start + SECOND, 2 * SECOND, SIGNAL);
-    assert(r.map.step == 938817 && r.map.revision == 2);
+    assert(r.nmea_map.step == 938817 && r.nmea_map.revision == 2);
     discipline(&r, start + 2 * SECOND, 3 * SECOND, SIGNAL);
-    assert(r.map.step_tick == 2 * SECOND && r.map.step == 938817);
-    assert(utc_at(r.map, 3 * SECOND) == start + 2 * SECOND);
+    assert(r.nmea_map.step_tick == 2 * SECOND && r.nmea_map.step == 938817);
+    assert(utc_at(r.nmea_map, 3 * SECOND) == start + 2 * SECOND);
 }
 
-static void holdover(void)
+static void independent(void)
 {
-    receiver_t r = {.bias = 45000};
-    const int64_t epoch = 1797766271LL * SECOND;
-    // A cold NMEA-only estimate may be quite wrong. A validated PPS pair
-    // must establish phase immediately and not inherit that rate estimate.
-    for (int i = 1; i <= 180; i++)
-        discipline(&r, epoch + i * SECOND + 14000 + 45 * i, i * SECOND, SIGNAL);
-    assert(r.map.ppb > 10000);
-    for (int i = 181; i <= 900; i++) {
-        discipline(&r, epoch + i * SECOND + 12 * i, i * SECOND, PPS);
-        if (i == 181)
-            assert(r.map.utc == epoch + i * SECOND + 12 * i && !r.map.ppb);
+    receiver_t r = {.bias = 45000}, reference = {.bias = 45000};
+    int64_t epoch = 1700000000LL * SECOND;
+    // 90 days of hourly observations. The serial phase bias and changes
+    // between signal and fix must not leak into either frequency estimate.
+    for (int i = 0; i <= 2160; i++) {
+        int64_t tick = (1 + 3600LL * i) * SECOND;
+        int64_t serial = epoch + tick + 12LL * i * 3600 + ((i % 3) - 1) * 1200;
+        discipline(&r, serial - 30000, tick, i % 2 ? FIX : SIGNAL);
+        discipline(&reference, serial, tick, SIGNAL);
+        if (i < 30)
+            discipline(&r, epoch + tick + 5LL * i * 3600, tick, PPS);
+        assert(r.nmea_map.ppb == reference.nmea_map.ppb);
+        assert(r.nmea_map.utc == reference.nmea_map.utc - 30000);
     }
-    mapping_t locked = r.map;
-    assert(abs(locked.ppb - 12000) < 100);
-    assert(locked.rate_sigma_ppb < 500);
-    uint8_t q[48] = {35}, out[48], first[48];
-    history_t history = {0};
-    exchange_t x;
-    assert(reply(&history, 1, q, 48, locked, locked.tick, first, &x));
-    int64_t tick = 0;
-    int handoff = 0, rate_handoff = 0;
-    for (int i = 1; i <= 10800; i++) {
-        tick = locked.tick + i * SECOND;
-        int64_t predicted = utc_at(locked, tick);
-        int bias = 14000 + (i == 3 || i == 500 ? 1000000 : 0);
-        // Actual oscillator shifts by 2 ppm after the first minute.
-        int drift = i > 60 ? (i - 60) * 2 : 0;
-        r.map.satellite = true;
-        discipline(&r, predicted + bias + drift, tick, SIGNAL);
-        assert(r.map.revision == locked.revision);
-        if (i == 12) {
-            assert(!strcmp(clock_source(r.map, tick), "HOLDOVER"));
-            assert(r.map.nmea_ready && r.map.nmea_bias == 14000 && !r.map.nmea_residual);
-            assert(reply(&history, 1, q, 48, r.map, tick, out, &x));
-            assert(!memcmp(out + 12, "NMEA", 4) && !memcmp(out + 16, first + 16, 8));
-        }
-        if (!r.map.holdover) {
-            assert(r.map.nmea_ready && r.map.hold_error > r.map.nmea_error);
-            if (!handoff) {
-                handoff = i;
-                assert(i >= SERIAL_SAMPLES && i < 10800);
-            }
-        }
-        if (r.map.serial_rate) {
-            assert(r.map.serial_rate_sigma < r.map.oscillator_rate_sigma);
-            if (!rate_handoff)
-                rate_handoff = i;
-        }
-        if (!handoff && !rate_handoff)
-            assert(llabs(r.map.utc - predicted) <= 1 && r.map.ppb == locked.ppb);
-        if (i == 500)
-            assert(r.map.holdover && !r.map.serial_rate);
-    }
-    assert(handoff && llabs(r.map.utc - utc_at(locked, tick) - 21480) < 500);
-    assert(rate_handoff && abs(r.map.ppb - locked.ppb - 2000) < 20);
-    assert(fabs(r.pps.rate - locked.ppb / 1000.) < .001);
-    int64_t correct = epoch + tick + SECOND;
-    discipline(&r, correct, tick + SECOND, PPS);
-    assert(r.map.utc == correct && r.map.revision == locked.revision + 1);
-    assert(!r.map.nmea_ready && !r.map.holdover && !r.map.nmea_bias);
-    assert(r.map.ppb == locked.ppb);
-}
-
-static void weak_holdover(void)
-{
-    receiver_t r = {.bias = 45000};
-    const int64_t epoch = 1797766271LL * SECOND;
-    discipline(&r, epoch, SECOND, PPS);
-    int phase = 0;
-    for (int i = 1; i <= 360; i++) {
-        int64_t t = (i + 1) * SECOND;
-        discipline(&r, epoch + i * SECOND + 20000, t, SIGNAL);
-        assert(r.map.utc == epoch + i * SECOND);
-        if (!r.map.holdover) {
-            assert(r.map.hold_error > r.map.nmea_error);
-            if (!phase)
-                phase = i;
-        }
-    }
-    // A single PPS leaves frequency poorly determined. No fixed timeout.
-    assert(phase && phase < 300);
-    assert(r.map.nmea_bias == 20000 && r.map.nmea_error > 4000);
-    for (int i = 361; i <= 400; i++)
-        discipline(&r, epoch + i * SECOND + SECOND, (i + 1) * SECOND, SIGNAL);
-    assert(r.map.holdover && r.map.revision == 1);
-    assert(!r.map.nmea_ready && !r.map.serial_rate);
-    discipline(&r, epoch + 401 * SECOND, 402 * SECOND, COARSE);
-    assert(!r.map.nmea_ready && !fresh(r.map, r.map.tick));
-    discipline(&r, epoch + 500 * SECOND, 501 * SECOND, FIX);
-    assert(!r.map.nmea_ready && r.map.holdover);
-}
-
-static void noisy_fallback(void)
-{
-    receiver_t r = {.bias = 45000};
-    const int64_t epoch = 1797766271LL * SECOND;
-    discipline(&r, epoch, SECOND, PPS);
-    // A long gap alone cannot justify an observation. A nine-point window
-    // with 20 ms dispersion must lose to this clock even after five minutes.
-    for (int i = 1; i <= 360; i++) {
-        int64_t t = (i + 1) * SECOND;
-        discipline(&r, epoch + i * SECOND + (i % 3 - 1) * 20000, t, SIGNAL);
-        assert(r.map.holdover);
-        if (r.map.serial_rate)
-            assert(r.map.serial_rate_sigma < r.map.oscillator_rate_sigma);
-    }
-    assert(r.map.nmea_error > r.map.hold_error && r.map.nmea_ready);
-    assert(!fresh(r.map, r.map.tick + 3 * SECOND));
-    assert(!strcmp(clock_source(r.map, r.map.tick), "HOLDOVER"));
-    discipline(&r, epoch + 361 * SECOND, 362 * SECOND, FIX);
-    assert(!r.map.nmea_ready && r.map.holdover);
+    assert(r.nmea_map.samples == 2161 && r.nmea_map.baseline_us == 90LL * 86400 * SECOND);
+    assert(abs(r.nmea_map.ppb - 12000) <= 1 && r.nmea_map.rate_sigma_ppb <= 2);
+    assert(r.nmea_map.uncertainty >= 45000 && r.pulse_map.samples == 30);
+    assert(r.pulse_map.pps_tick == (1 + 3600LL * 29) * SECOND);
+    mapping_t last = r.nmea_map;
+    discipline(&r, epoch + last.tick + SECOND, last.tick + SECOND, PPS);
+    assert(!memcmp(&last, &r.nmea_map, sizeof last));
+    discipline(&r, last.utc + 2 * SECOND, last.tick + SECOND, SIGNAL);
+    assert(r.nmea_map.samples == 1 && r.nmea_map.baseline_us == 0);
 }
 static receiver_t training(bool variable)
 {
@@ -232,41 +167,21 @@ static void adaptive(void)
 {
     receiver_t calm = training(false), variable = training(true);
     assert(variable.walk > calm.walk && calm.walk > 0);
-    receiver_t quiet = calm, noisy = calm, shifted = calm;
-    mapping_t anchor = calm.map;
-    int early = 0, late = 0;
-    uint32_t previous = 0, start_sigma = 0;
-    for (int i = 1; i <= 1800; i++) {
-        int64_t t = anchor.tick + i * SECOND;
-        int64_t utc = utc_at(anchor, t);
-        discipline(&calm, utc, t, COARSE);
-        discipline(&variable, utc, t, COARSE);
-        assert(calm.map.hold_error >= previous && variable.map.hold_error >= calm.map.hold_error);
-        previous = calm.map.hold_error;
-        discipline(&quiet, utc + 12000, t, SIGNAL);
-        discipline(&noisy, utc + 12000 + (i % 3 - 1) * 100, t, SIGNAL);
-        discipline(&shifted, utc + 18000 + (i % 3 - 1) * 100, t, SIGNAL);
-        if (i == SERIAL_SAMPLES + 1)
-            start_sigma = noisy.map.serial_rate_sigma;
-        if (!quiet.map.holdover && !early)
-            early = i;
-        if (!noisy.map.holdover && !late)
-            late = i;
-        // A shared 6 ms shift changes the estimated bias but cancels in slope.
-        assert(noisy.map.serial_rate_sigma == shifted.map.serial_rate_sigma);
-        assert(noisy.map.ppb == shifted.map.ppb);
-    }
-    assert(early && (!late || late > early));
-    assert(calm.map.rate_sigma_ppb > anchor.rate_sigma_ppb);
-    assert(noisy.map.nmea_error > quiet.map.nmea_error);
-    assert(noisy.map.serial_rate_sigma < start_sigma);
-    assert(shifted.map.nmea_bias - noisy.map.nmea_bias == 6000);
-    assert(calm.map.pps_tick == anchor.tick && !calm.map.nmea_ready);
-    // Compare the propagated variance with the analytic integrated random walk.
+
+    mapping_t anchor = calm.pulse_map;
     double t = 1800;
     double expected =
         calm.pps.xx + 1. / 12 + 2 * t * calm.pps.xy + t * t * (calm.pps.yy + t * calm.walk / 3);
-    assert(fabs(calm.live.xx - expected) < 1e-6);
+    double sigma = predicted_sigma_us(&anchor, anchor.tick + 1800 * SECOND);
+    assert(fabs(sigma * sigma - expected) < 1e-6);
+    for (int i = 901; i <= 2700; i++) {
+        int64_t utc = (1700000000LL + i) * SECOND + 12 * i;
+        discipline(&calm, utc + (i == 2700 ? 100000 : 0), i * SECOND, SIGNAL);
+        discipline(&variable, utc + (i % 3 - 1) * 5000, i * SECOND, SIGNAL);
+    }
+    assert(calm.pulse_map.samples == 900 && calm.pulse_map.tick == anchor.tick);
+    assert(calm.nmea_map.nmea_sigma < variable.nmea_map.nmea_sigma);
+    assert(llabs(calm.nmea_map.utc - utc_at(anchor, 2700 * SECOND)) < 10);
 }
 
 static void edge_timing(void)
@@ -280,10 +195,10 @@ static void edge_timing(void)
         b.gga_tick = edge + 20000 + 10000 * (i % 3);
         discipline(&a, utc + a.gga_tick - edge, a.gga_tick, PPS);
         discipline(&b, utc + b.gga_tick - edge, b.gga_tick, PPS);
-        assert(a.walk == b.walk && a.map.ppb == b.map.ppb);
-        assert(a.map.pps_tick == edge && b.map.pps_tick == edge);
+        assert(a.walk == b.walk && a.pulse_map.ppb == b.pulse_map.ppb);
+        assert(a.pulse_map.pps_tick == edge && b.pulse_map.pps_tick == edge);
     }
-    assert(abs(a.map.ppb - 7000) < 2 && b.map.uncertainty > a.map.uncertainty);
+    assert(abs(a.pulse_map.ppb - 7000) < 2 && b.pulse_map.uncertainty > a.pulse_map.uncertainty);
 }
 
 static int64_t fake_timer(void)
@@ -307,16 +222,15 @@ static void packets(void)
     measure_precision(fake_timer);
     assert(ntp_precision == -20);
     assert(reply(&h, 1, q, 48, (mapping_t){0}, 100, p, &x));
-    assert(p[1] == 16 && (p[0] >> 6) == 3 && !memcmp(p+12, "LCL", 4));
+    assert(p[1] == 16 && (p[0] >> 6) == 3 && !memcmp(p + 12, "LCL", 4));
     assert(reply(&h, 1, q, 48, m, 2000101, p, &x));
-    assert(p[1] == 16 && !memcmp(p+12, "LCL", 4));
+    assert(p[1] == 16 && !memcmp(p + 12, "LCL", 4));
     mapping_t serial = m;
     serial.source = FIX;
     serial.satellite = true;
-    serial.nmea_ready = true;
     serial.nmea_error = 500;
     assert(reply(&h, 1, q, 48, serial, 100, p, &x));
-    assert(p[1] == 1 && !memcmp(p+12, "NMEA", 4) && p[11] == 33);
+    assert(p[1] == 1 && !memcmp(p + 12, "NMEA", 4) && p[11] == 33);
     serial.satellite = false;
     assert(reply(&h, 1, q, 48, serial, 100, p, &x));
     assert(p[1] == 16 && p[11] == 66);
@@ -363,9 +277,8 @@ int main(void)
     lock();
     filter();
     discontinuity();
-    holdover();
-    weak_holdover();
-    noisy_fallback();
+    concurrent();
+    independent();
     adaptive();
     edge_timing();
     packets();

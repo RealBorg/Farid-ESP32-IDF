@@ -1,5 +1,6 @@
 #include "clock_report.h"
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -33,7 +34,7 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
     if (live)
         snprintf(score, sizeof score, "%" PRIu64, distance);
     difference(delta, m, bank->clocks + bank->selected, now);
-    difference(gnss, m, bank->clocks + GNSS_SLOT, now);
+    difference(gnss, m, bank->clocks + local_slot(bank, now), now);
     int64_t ns = utc_ns_at(m, now);
     return snprintf(
         buf, cap,
@@ -42,13 +43,15 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
         "\"utc_s\":%" PRId64 ",\"utc_ns\":%" PRId64 ",\"offset_us\":%" PRId64 ","
         "\"minus_selected_ns\":%s,\"minus_gnss_ns\":%s,\"phase_correction_ns\":%" PRId64 ","
         "\"frequency_ppb\":%" PRId32 ",\"frequency_adjustment_ppb\":%" PRId32 ","
+        "\"fit_ppb\":%.6f,\"fit_sigma_ppb\":%.6g,"
         "\"phase_sigma_ns\":%.0f,\"frequency_sigma_ppb\":%" PRIu32 ","
         "\"dispersion_us\":%" PRId64 ",\"root_distance_us\":%s,\"rx_minus_tx_ns\":%s}",
         clock_source(*m, now), peer, i == bank->selected ? "true" : "false",
         live ? "true" : "false", (unsigned)(live ? (m->stratum ? m->stratum : 1) : 16), m->samples,
         now - m->tick, (int64_t)(ns / NTP_NS), (int64_t)(ns % NTP_NS), ns / 1000 - now, delta, gnss,
-        m->phase_correction_ns, m->ppb, m->frequency_adjustment_ppb,
-        1000 * predicted_sigma_us(m, now), m->rate_sigma_ppb, dispersion_us(m, now), score, raw);
+        m->phase_correction_ns, m->ppb, m->frequency_adjustment_ppb, m->fit_ppb,
+        1000 * sqrt(m->rate_var), 1000 * predicted_sigma_us(m, now), m->rate_sigma_ppb,
+        dispersion_us(m, now), score, raw);
 }
 
 static bool send_clock(const clock_bank_t *bank, unsigned i, const char *key, bool comma,
@@ -64,23 +67,33 @@ static bool send_clock(const clock_bank_t *bank, unsigned i, const char *key, bo
 
 bool clock_report(const clock_bank_t *bank, report_sink_t send, void *ctx)
 {
-    char buf[320], lg[32], ng[32], ln[32];
-    const mapping_t *gnss = bank->clocks + GNSS_SLOT, *radio = bank->clocks + bank->radio;
-    const mapping_t *ip = bank->clocks + IP_SLOT;
+    char buf[512], lg[32], ng[32], ln[32], np[32], lp[32], ipps[32], ls[32], is[32];
+    unsigned local = local_slot(bank, bank->now);
+    const mapping_t *gnss = bank->clocks + local, *radio = bank->clocks + bank->radio;
+    const mapping_t *ip = bank->clocks + IP_SLOT, *pps = bank->clocks + PPS_SLOT,
+                    *serial = bank->clocks + NMEA_SLOT;
     difference(lg, radio, gnss, bank->now);
     difference(ng, ip, gnss, bank->now);
     difference(ln, radio, ip, bank->now);
+    difference(np, serial, pps, bank->now);
+    difference(lp, radio, pps, bank->now);
+    difference(ipps, ip, pps, bank->now);
+    difference(ls, radio, serial, bank->now);
+    difference(is, ip, serial, bank->now);
     int n = snprintf(
         buf, sizeof buf,
-        ",\"selected_clock\":\"%s\",\"comparison_tick_us\":%" PRId64 ","
-        "\"comparisons_ns\":{\"lora_minus_gnss\":%s,\"ntp_minus_gnss\":%s,\"lora_minus_ntp\":%s},"
-        "\"clocks\":{",
-        clock_kind(bank->clocks + bank->selected), bank->now, lg, ng, ln);
+        ",\"selected_clock\":\"%s\",\"comparison_tick_us\":%" PRId64
+        ",\"selection_tick_us\":%" PRId64 ","
+        "\"comparisons_ns\":{\"lora_minus_gnss\":%s,\"ntp_minus_gnss\":%s,\"lora_minus_ntp\":%s,"
+        "\"nmea_minus_pps\":%s,\"lora_minus_pps\":%s,\"ntp_minus_pps\":%s,"
+        "\"lora_minus_nmea\":%s,\"ntp_minus_nmea\":%s},\"clocks\":{",
+        clock_kind(bank->clocks + bank->selected), bank->now, bank->ranked_at, lg, ng, ln, np, lp,
+        ipps, ls, is);
     if (n < 0 || (size_t)n >= sizeof buf || !send(ctx, buf, n))
         return false;
-    const char *names[] = {"gnss", "ntp", "lora"};
-    const unsigned slots[] = {GNSS_SLOT, IP_SLOT, bank->radio};
-    for (unsigned j = 0; j < 3; j++) {
+    const char *names[] = {"gnss", "pps", "nmea", "ntp", "lora"};
+    const unsigned slots[] = {local, PPS_SLOT, NMEA_SLOT, IP_SLOT, bank->radio};
+    for (unsigned j = 0; j < sizeof slots / sizeof slots[0]; j++) {
         if (!send_clock(bank, slots[j], names[j], j != 0, send, ctx))
             return false;
     }

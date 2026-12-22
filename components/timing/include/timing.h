@@ -20,14 +20,12 @@ typedef struct {
     bool pps_comparison;
     int32_t frequency_adjustment_ppb;
     int16_t fraction_ns;
-    double phase_var, phase_rate_cov, rate_var;
+    double phase_var, phase_rate_cov, rate_var, fit_ppb;
     uint32_t samples;
-    bool calibrated, holdover, satellite;
-    int64_t pps_tick, reference_utc, nmea_residual;
-    uint32_t hold_error, nmea_error, serial_rate_sigma, oscillator_rate_sigma;
+    bool calibrated, satellite;
+    int64_t pps_tick, reference_utc, baseline_us;
+    uint32_t nmea_error;
     double walk;
-    int32_t nmea_bias;
-    bool nmea_ready, serial_rate;
 } mapping_t;
 // Two-state clock in us and ppm with phase/rate cross-covariance.
 typedef struct {
@@ -50,15 +48,14 @@ typedef struct {
     unsigned count;
 } stability_t;
 typedef struct {
-    mapping_t map;
-    clock_fit_t pps, serial, live;
+    mapping_t nmea_map, pulse_map;
+    clock_fit_t pps, serial;
     stability_t scales[16];
     unsigned consecutive;
     double initial_ppm, walk, alignment_variance;
-    series_t latency, jitter, offsets;
-    int64_t serial_tick, prev_offset, prev_delta;
-    source_t serial_mode;
-    double bias_variance, delay_sigma;
+    series_t latency, jitter, offsets, ticks;
+    int64_t serial_start, prev_offset, prev_delta;
+    int serial_delay;
     double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
     int64_t date, date_tick, gga_tick, gga_edge, processed_tick;

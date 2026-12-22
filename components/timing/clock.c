@@ -26,7 +26,8 @@ const char *clock_source(mapping_t m, int64_t now)
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return !fresh(m, now) ? "HOLDOVER" : m.source == RADIO_TIME ? "LoRa" : "NTP";
     static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
-    if (m.holdover || (m.source && now - m.tick > 2 * SECOND))
+    if ((m.source && now - m.tick > 2 * SECOND) ||
+        (m.source >= SIGNAL && m.source < PPS && !m.satellite))
         return "HOLDOVER";
     return names[m.source];
 }
@@ -35,7 +36,7 @@ bool fresh(mapping_t m, int64_t t)
 {
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return t >= m.tick && t <= m.valid_until;
-    return m.source >= SIGNAL && (!m.holdover || m.uncertainty < 100000) && t >= m.tick &&
+    return (m.source == PPS || (m.source >= SIGNAL && m.satellite)) && t >= m.tick &&
            t - m.tick <= 2 * SECOND;
 }
 
@@ -79,21 +80,10 @@ static int64_t median(const series_t *s)
     return sorted[s->count / 2];
 }
 
-static double scatter(const series_t *s)
-{
-    int64_t center = median(s);
-    series_t deviations = {0};
-    for (unsigned i = 0; i < s->count; i++)
-        push(&deviations, llabs(s->samples[i] - center));
-    // Median absolute deviation scaled to Gaussian standard deviation.
-    return fmax(sqrt(TICK_VAR), MAD_TO_SIGMA * median(&deviations));
-}
-
 void calibrate(receiver_t *r, int us, int64_t tick)
 {
     push(&r->latency, us);
     r->delay = median(&r->latency);
-    r->delay_sigma = scatter(&r->latency);
     r->cal_tick = tick;
 }
 
@@ -157,8 +147,7 @@ static double phase_var(double xx, double xy, double yy, double q, double t)
     return xx + t * (2 * xy + t * (yy + q * t / 3));
 }
 
-// Keep fractional phase and the complete prediction covariance, even if
-// only frequency is corrected. No update may overwrite the PPS checkpoint.
+// Project a copy of the edge fit without moving its observation anchor.
 static void predict(clock_fit_t *f, int64_t tick, double q)
 {
     double t = (tick - f->tick) / 1e6;
@@ -228,18 +217,14 @@ static uint32_t sigma_ppb(double var)
     return bound(1000 * sqrt(var));
 }
 
-static int64_t fitted(const clock_fit_t *f)
-{
-    return f->origin + llround(f->phase);
-}
-
 void clock_publish(mapping_t *m, const clock_fit_t *f, int64_t prior_ns, int32_t prior_ppb)
 {
     int64_t phase = llround(f->phase);
     m->tick = f->tick;
     m->utc = f->tick + f->origin + phase;
     m->fraction_ns = lround((f->phase - phase) * 1000);
-    m->ppb = lround(f->rate * 1000);
+    m->fit_ppb = f->rate * 1000;
+    m->ppb = lround(m->fit_ppb);
     m->phase_var = f->xx;
     m->phase_rate_cov = f->xy;
     m->rate_var = f->yy;
@@ -262,176 +247,102 @@ static void record_step(mapping_t *m, int64_t tick, int64_t error)
 
 static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
 {
-    mapping_t *m = &r->map;
+    mapping_t *m = &r->pulse_map;
     clock_fit_t *p = &r->pps;
     int64_t edge = r->paired == r->gga_edge && r->paired && tick == r->gga_tick ? r->paired : tick;
     int64_t offset = edge == tick ? raw : r->paired_epoch * SECOND - edge;
+    if (edge <= p->tick)
+        return;
     double rate = p->tick ? p->rate : r->initial_ppm;
     double var = p->tick ? p->yy + r->walk * (edge - p->tick) / 1e6 : square(RATE_LIMIT / 3);
+    int64_t prior = m->source ? utc_ns_at(m, tick) : 0;
     if (reset) {
         record_step(m, tick,
                     offset + tick + llround((tick - edge) * rate / 1e6) - utc_at(*m, tick));
         p->tick = 0;
-        r->serial_mode = WAITING;
     }
-    // Use pulse-to-pulse increments for stability, independent of GGA lag.
     double noise = observe_walk(r, edge, offset, reset);
     observe(p, edge, offset, noise, r->walk, rate, var);
-    r->live = *p;
-    predict(&r->live, tick, r->walk);
-    r->live.xx += TICK_VAR + r->alignment_variance;
+    // Publish at GGA time for track association. Keep the fit at the edge.
+    clock_fit_t projected = *p;
+    predict(&projected, tick, r->walk);
+    projected.xx += TICK_VAR + r->alignment_variance;
+    clock_publish(m, &projected, prior, m->ppb);
     m->walk = r->walk;
     m->pps_tick = edge;
     m->pps_sigma = bound(sqrt(noise));
-    m->holdover = m->nmea_ready = false;
-    m->nmea_bias = m->hold_error = m->nmea_error = 0;
-    m->serial_rate_sigma = 0;
+    m->calibrated = r->cal_tick != 0;
+    m->latency = lround(r->delay);
 }
 
-static void serial_reset(receiver_t *r, source_t src)
+// Serial delay contributes phase bias, but a constant delay cancels in
+// frequency. Use a constant-rate Kalman fit over the whole observation
+// span. Keep only the last nine observations for the current phase.
+static void serial_sample(receiver_t *r, int64_t tick, int64_t raw, bool reset)
 {
-    r->serial_mode = src;
-    r->serial.tick = 0;
-    r->jitter = (series_t){0};
-    r->offsets = (series_t){0};
-    r->bias_variance = square(r->bias / 3.);
-    r->map.nmea_bias = 0;
-    r->map.serial_rate_sigma = 0;
-    r->map.nmea_sigma = 0;
-}
-
-// A second difference cancels constant phase and rate. Its variance is
-// six times the independent timestamp variance for equally spaced samples.
-static double serial_noise(receiver_t *r, int64_t raw, int64_t detrended)
-{
+    mapping_t *m = &r->nmea_map;
+    int64_t prior = m->source ? utc_ns_at(m, tick) : 0;
+    if (reset) {
+        record_step(m, tick, raw + tick - utc_at(*m, tick));
+        r->serial = (clock_fit_t){0};
+        r->serial_start = tick;
+        m->samples = 0;
+    }
+    if (reset || tick - m->tick > 2500000) {
+        r->offsets = r->ticks = r->jitter = (series_t){0};
+        r->prev_offset = raw;
+    }
+    // A second difference cancels constant phase and rate. Its variance
+    // is six times the independent timestamp variance at equal spacing.
     int64_t delta = raw - r->prev_offset;
     if (r->offsets.count >= 2)
         push(&r->jitter, llabs(delta - r->prev_delta));
     r->prev_delta = delta;
     r->prev_offset = raw;
-    push(&r->offsets, detrended);
-    if (!r->jitter.count)
-        return fmax(TICK_VAR, r->cal_tick ? square(r->delay_sigma) : r->bias_variance);
-    return fmax(TICK_VAR, square(MAD_TO_SIGMA * median(&r->jitter)) / 6);
-}
-
-static void fallback(receiver_t *r, int64_t tick, int64_t raw, source_t src)
-{
-    mapping_t *m = &r->map;
-    clock_fit_t *live = &r->live, *f = &r->serial;
-    predict(live, tick, r->walk);
-    m->holdover = true;
-    m->hold_error = bound(3 * sqrt(live->xx));
-    m->oscillator_rate_sigma = sigma_ppb(live->yy);
-    if (src == COARSE)
-        return;
-
-    int64_t slope = rate_adjustment(tick - m->pps_tick, lround(r->pps.rate * 1000));
-    double noise = serial_noise(r, raw, raw - slope);
+    push(&r->offsets, raw);
+    push(&r->ticks, tick);
+    double bias = square(r->bias / 3.);
+    double noise = r->jitter.count ? square(MAD_TO_SIGMA * median(&r->jitter)) / 6 : bias;
+    noise = fmax(TICK_VAR, noise);
     m->nmea_sigma = bound(sqrt(noise));
-    // Prior for the serial path while the independent fit is warming up.
-    if (llabs(raw - fitted(live)) <= EPOCH_GATE)
-        m->nmea_error = bound(3 * sqrt(r->bias_variance + square(r->delay_sigma) + noise));
-    if (r->offsets.count < SERIAL_SAMPLES)
-        return;
-    int64_t center = median(&r->offsets) + slope;
-    double spread = scatter(&r->offsets);
-    int64_t prediction = fitted(live);
-    if (llabs(raw - center) > 3 * fmax(spread, sqrt(noise)) ||
-        llabs(center - prediction) > EPOCH_GATE)
-        return;
-
-    bool have_slope = f->tick != 0;
-    if (!have_slope) {
-        // Gaussian sample median variance is approximately pi*sigma²/(2n).
-        // The projection error shared by all observations cannot average away.
-        double elapsed = (tick - r->pps.tick) / 1e6;
-        double v = phase_var(r->pps.xx, r->pps.xy, r->pps.yy, r->walk, elapsed) +
-                   r->alignment_variance + TICK_VAR +
-                   MEDIAN_VARIANCE_FACTOR * square(spread) / r->offsets.count;
-        int64_t shift = center - fitted(&r->pps) - slope - r->calibration;
-        if (v < r->bias_variance && llabs(shift) < EPOCH_GATE) {
-            m->nmea_bias = shift;
-            r->bias_variance = v;
-        }
-    }
-    // Give the independent serial slope a diffuse prior (one second per
-    // second). Otherwise the oscillator prior itself could win the comparison.
-    observe(f, tick, raw, noise, r->walk, r->initial_ppm, square(SECOND));
-    // Keep uncertainty in absolute delay separate from independent timestamp
-    // scatter. The former is a common offset, so it cancels in frequency.
-    double shared = r->bias_variance + square(r->delay_sigma);
-    double phase_var_nmea = shared + noise + f->xx;
-    m->nmea_ready = true;
-    m->serial_rate_sigma = sigma_ppb(f->yy);
-    m->nmea_residual = fitted(f) - m->nmea_bias - prediction;
-    m->nmea_error = bound(3 * sqrt(phase_var_nmea));
-    if (llabs(m->nmea_residual) > EPOCH_GATE)
-        return;
-
-    bool phase = m->nmea_error < m->hold_error;
-    bool rate =
-        m->serial_rate_sigma < m->oscillator_rate_sigma && have_slope && fabs(f->rate) < RATE_LIMIT;
-    if (phase) {
-        // Bounded phase slew. Include the unapplied residual in dispersion.
-        double limit = RATE_LIMIT * (tick - m->tick) / 1e6;
-        double shift = (f->origin - live->origin) + f->phase - live->phase - m->nmea_bias;
-        double move = fmax(-limit, fmin(limit, shift));
-        live->phase += move;
-        live->xx = fmin(live->xx, square(sqrt(phase_var_nmea) + fabs(shift - move) / 3));
-        m->holdover = false;
-    }
-    if (rate) {
-        live->rate = f->rate;
-        live->yy = f->yy;
-        m->serial_rate = true;
-    }
-    if (phase && rate)
-        live->xy = f->xy;
-    else if (rate || phase)
-        // The cross-correlation between different fits is unknown. Keeping
-        // the Cauchy bound avoids claiming fresh independent rates every second.
-        live->xy = sqrt(live->xx * live->yy);
+    // Limit the leverage of unusually quiet windows on the long-term slope.
+    observe(&r->serial, tick, raw, fmax(noise, 1e6), 0, 0, square(RATE_LIMIT / 3));
+    clock_fit_t current = r->serial;
+    series_t projected = {0};
+    for (unsigned i = 0; i < r->offsets.count; i++)
+        push(&projected,
+             r->offsets.samples[i] + llround((tick - r->ticks.samples[i]) * current.rate / 1e6));
+    current.origin = median(&projected);
+    current.phase = 0;
+    double span =
+        (tick - r->ticks.samples[r->ticks.count < SERIAL_SAMPLES ? 0 : r->ticks.next]) / 1e6;
+    current.xx =
+        bias + MEDIAN_VARIANCE_FACTOR * noise / projected.count + square(span) * current.yy;
+    current.xy = 0;
+    clock_publish(m, &current, prior, m->ppb);
+    m->baseline_us = tick - r->serial_start;
+    m->nmea_error = bound(3 * sqrt(bias + noise + square(span) * current.yy));
+    m->latency = r->serial_delay;
 }
 
 void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
 {
-    mapping_t *m = &r->map;
+    mapping_t *m = src == PPS ? &r->pulse_map : &r->nmea_map;
     if (m->source && tick <= m->tick)
         return;
-    int64_t prior_ns = m->source ? utc_ns_at(m, tick) : 0;
     int64_t raw = utc - tick;
     bool step = !m->source || llabs(utc - utc_at(*m, tick)) > EPOCH_GATE;
-    m->serial_rate = false;
     if (src == PPS) {
-        lock_pps(r, tick, raw, step || m->source != PPS || tick - m->tick > 2500000);
+        lock_pps(r, tick, raw, step || tick - m->tick > 2500000);
+        if (m->tick != tick)
+            return;
     } else {
-        if (src != r->serial_mode || tick - r->serial_tick > 2500000 || (step && !m->pps_tick))
-            serial_reset(r, src);
-        r->serial_tick = tick;
-        m->nmea_ready = false;
-        m->nmea_error = 0;
-        if (m->pps_tick) {
-            fallback(r, tick, raw, src);
-        } else {
-            if (step)
-                record_step(m, tick, utc - utc_at(*m, tick));
-            double noise = serial_noise(r, raw, raw);
-            m->nmea_sigma = bound(sqrt(noise));
-            observe(&r->serial, tick, raw, noise, 0, r->initial_ppm, square(RATE_LIMIT / 3));
-            r->live = r->serial;
-            r->live.xx += r->bias_variance;
-            m->nmea_error = bound(3 * sqrt(r->bias_variance + noise));
-        }
+        serial_sample(r, tick, raw, step || m->source == COARSE);
+        m->satellite = src != COARSE;
     }
-    clock_publish(m, &r->live, prior_ns, m->ppb);
-    if (src == PPS)
-        m->oscillator_rate_sigma = m->rate_sigma_ppb;
     m->source = src;
     m->raw = raw;
-    m->calibrated = r->cal_tick != 0;
-    m->latency = lround(r->delay);
     m->wire = r->wire;
-    if (!m->holdover)
-        m->reference_utc = m->utc;
+    m->baud = r->baud;
+    m->reference_utc = m->utc;
 }

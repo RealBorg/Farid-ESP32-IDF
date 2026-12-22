@@ -28,5 +28,5 @@ typedef struct {
 void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsigned baud);
 void block_finish(block_t *b);
 void block_json(const block_t *b, cJSON *o);
-void publish_block(const block_t *b);
+void publish_block(const block_t *b, int64_t epoch);
 void read_block(block_t *b);

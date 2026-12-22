@@ -50,7 +50,7 @@ static void pair_time(receiver_t *r)
     r->processed_tick = tick;
     bool signal = r->signal >= tick && r->signal - tick <= 2500000;
     source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
-    int64_t utc = r->date * SECOND + r->frac + r->wire + llround(r->delay) + r->calibration;
+    int64_t utc = r->date * SECOND + r->frac + r->wire + r->serial_delay + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
     int64_t extra = lag - r->wire - r->frac;
     // Do not assign a buffered sentence to a newer pulse during date parsing.
@@ -58,32 +58,24 @@ static void pair_time(receiver_t *r)
         llabs(extra) <= 250000) {
         int64_t dt = edge - r->paired;
         if (r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
-            if (r->map.pairs < 3)
-                r->map.pairs++;
+            if (r->pulse_map.pairs < 3)
+                r->pulse_map.pairs++;
         } else
-            r->map.pairs = 1;
+            r->pulse_map.pairs = 1;
         r->paired_epoch = r->date;
         r->paired = edge;
-        if (r->map.pairs == 3) {
-            int64_t corr = lag * r->map.ppb / 1000000000;
+        if (r->pulse_map.pairs == 3) {
+            int64_t corr = lag * r->pulse_map.ppb / 1000000000;
             calibrate(r, extra + corr, tick);
-            utc = r->date * SECOND + lag + corr;
-            src = PPS;
+            discipline(r, r->date * SECOND + lag + corr, tick, PPS);
         }
     } else
-        r->map.pairs = 0;
-    r->map.satellite = signal;
-    // Once referenced, coast through blocks without satellite evidence.
-    // A plausible PPS pair still takes precedence.
-    if (src != PPS && !signal) {
-        if (!r->map.pps_tick && r->map.source) {
-            // Keep the original anchor. Packet dispersion grows from its age.
-            r->map.holdover = true;
-            return;
-        }
-        src = COARSE;
-    }
-    discipline(r, utc, tick, src);
+        r->pulse_map.pairs = 0;
+    r->nmea_map.satellite = signal;
+    // A dated GGA can feed both estimators. GSV evidence gates only
+    // the serial observations. Retain the last anchor over signal loss.
+    if (signal || !r->nmea_map.source)
+        discipline(r, utc, tick, signal ? src : COARSE);
 }
 static int hexval(char c)
 {

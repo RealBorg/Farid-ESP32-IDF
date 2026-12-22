@@ -96,12 +96,12 @@ int main(void)
     mapping_t ip = {.source = IP_TIME, .tick = SECOND, .valid_until = 192 * SECOND};
     mapping_t radio = {.source = RADIO_TIME, .tick = SECOND, .valid_until = 48 * SECOND};
     mapping_t gnss = {.source = PPS, .tick = SECOND};
-    clock_bank_t bank = {.clocks = {[GNSS_SLOT] = gnss, [RADIO_SLOT] = radio, [IP_SLOT] = ip}};
-    bank.clocks[GNSS_SLOT].uncertainty = 1;
+    clock_bank_t bank = {.clocks = {[PPS_SLOT] = gnss, [RADIO_SLOT] = radio, [IP_SLOT] = ip}};
+    bank.clocks[PPS_SLOT].uncertainty = 1;
     bank.clocks[IP_SLOT].uncertainty = 2000;
     bank.clocks[RADIO_SLOT].uncertainty = 1000;
     select_clocks(&bank, 2 * SECOND);
-    assert(bank.selected == GNSS_SLOT);
+    assert(bank.selected == PPS_SLOT);
     select_clocks(&bank, 4 * SECOND);
     assert(bank.selected == RADIO_SLOT);
     bank.clocks[RADIO_SLOT + 1] = radio;
@@ -122,6 +122,31 @@ int main(void)
     assert(bank.selected == IP_SLOT);
     select_clocks(&bank, 200 * SECOND);
     assert(!strcmp(ntp_reference(&bank.clocks[bank.selected], bank.now), "LCL"));
+    // Cost changes wait for the next minute. Availability changes do not.
+    bank = (clock_bank_t){0};
+    bank.clocks[IP_SLOT] = ip;
+    bank.clocks[IP_SLOT].uncertainty = 100;
+    radio.valid_until = 180 * SECOND;
+    radio.uncertainty = 1000;
+    bank.clocks[RADIO_SLOT] = radio;
+    maintain_clocks(&bank, SECOND);
+    assert(bank.selected == IP_SLOT);
+    bank.clocks[RADIO_SLOT].uncertainty = 10;
+    maintain_clocks(&bank, 60 * SECOND);
+    assert(bank.selected == IP_SLOT && bank.ranked_at == SECOND);
+    maintain_clocks(&bank, 61 * SECOND);
+    assert(bank.selected == RADIO_SLOT);
+    bank.clocks[NMEA_SLOT] =
+        (mapping_t){.tick = 62 * SECOND, .source = SIGNAL, .satellite = true, .uncertainty = 45000};
+    bank.clocks[PPS_SLOT] = (mapping_t){.tick = 62 * SECOND, .source = PPS, .uncertainty = 0};
+    maintain_clocks(&bank, 62 * SECOND);
+    assert(bank.selected == PPS_SLOT);
+    bank.clocks[NMEA_SLOT].tick = 65 * SECOND;
+    maintain_clocks(&bank, 65 * SECOND);
+    assert(bank.selected == RADIO_SLOT && local_slot(&bank, 65 * SECOND) == NMEA_SLOT);
+    bank.clocks[RADIO_SLOT].valid_until = bank.clocks[IP_SLOT].valid_until = 65 * SECOND;
+    maintain_clocks(&bank, 66 * SECOND);
+    assert(bank.selected == NMEA_SLOT);
     test_udp();
     test_radio();
     puts("FARID IP and interleaved LoRa tests passed");

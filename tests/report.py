@@ -5,10 +5,14 @@ empty, live, stale = map(json.loads, sys.stdin)
 assert empty["selected_clock"] == "none"
 assert not any(empty["clocks"].values())
 assert not empty["lora_peers"]
-assert live["selected_clock"] == "gnss"
+assert live["selected_clock"] == "pps"
 assert live["comparison_tick_us"] == 2000000
 assert live["clocks"]["gnss"]["utc_ns"] == 225
-assert live["comparisons_ns"] == dict(lora_minus_gnss=2002, ntp_minus_gnss=1001, lora_minus_ntp=1001)
+assert live["comparisons_ns"] == dict(lora_minus_gnss=2002, ntp_minus_gnss=1001, lora_minus_ntp=1001,
+    nmea_minus_pps=-30000, lora_minus_pps=2002, ntp_minus_pps=1001,
+    lora_minus_nmea=32002,ntp_minus_nmea=31001)
+assert live["clocks"]["pps"] == live["clocks"]["gnss"]
+assert live["selection_tick_us"] == 2000000
 assert len(live["lora_peers"]) == 8
 assert live["lora_peers"]["192.168.1.102"] == live["clocks"]["lora"]
 assert live["lora_peers"]["192.168.1.103"]["rx_minus_tx_ns"] == 827

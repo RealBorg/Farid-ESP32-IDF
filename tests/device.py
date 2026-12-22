@@ -65,16 +65,14 @@ for page in pages + ["gnss"]:
         assert signals == sorted(signals, reverse=True)
         assert all(isinstance(s["used"], bool) for s in data["satellites"])
     if page == "time_stat":
-        assert set(data["clocks"]) == {"gnss","lora","ntp"}
-        assert data["selected_clock"] in ("none","gnss","lora","ntp")
+        assert set(data["clocks"]) == {"gnss","pps","nmea","lora","ntp"}
+        assert data["selected_clock"] in ("none","pps","nmea","lora","ntp")
         assert isinstance(data["lora_peers"],dict)
         assert data["reference_id"] in ("PPS", "NMEA", "LCL", "LoRa", "NTP")
-        assert data["pps_age_us"] >= -1 and data["hold_error_us"] >= 0
+        assert data["pps_age_us"] >= -1 and data["nmea_baseline_us"] >= 0
         assert data["rate_walk_ppm2_s"] >= 0
-        if "nmea_error_us" in data:
-            if data["nmea_rate_used"]:
-                assert data["nmea_rate_sigma_ppb"] < data["oscillator_rate_sigma_ppb"]
-            assert "nmea_residual_us" in data and "nmea_bias_us" in data
+        assert data["comparison_tick_us"] >= data["selection_tick_us"]
+        assert "nmea_minus_pps" in data["comparisons_ns"]
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 for path in ("nav_track.csv", "track.csv"):
     track = fetch(path)

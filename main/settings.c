@@ -266,6 +266,7 @@ void restore_clock(receiver_t *r)
 {
     if (!boot.baud || boot.baud != (uint32_t)r->baud)
         return;
+    r->serial_delay = boot.delay;
     r->delay = boot.delay;
     r->initial_ppm = boot.ppb / 1000.;
     ESP_LOGI("state", "Restored PPS checkpoint %u", (unsigned)boot.checkpoints);

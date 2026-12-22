@@ -144,7 +144,7 @@ the command. Only one program should use the port at a time.
   optionally dns. AP mode requires a static IP and WPA2 passphrase.
 - Set `gnss.baud` to the first speed to probe (default 115200), `gnss.pps` to
   1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
-  to the NMEA UTC estimate in addition to wire time and learned delay.
+  to the NMEA UTC estimate in addition to wire time and the fixed delay loaded at startup.
   It never shifts PPS observations.
 - The firmware keeps the warm start estimate in a separate `clockstate.json`.
   Inspect it with `./faridctl cat clockstate.json` or download it with
@@ -272,7 +272,7 @@ duration such as `0d5h17m32s`. See `/sys_log` for the latest seven events, newes
 
 TIME STAT shows active receiver and service flags. Dispersion is the NTP
 packet's root dispersion rounded to microseconds. NMEA latency includes
-wire delay, learned receiver latency and the manual calibration offset.
+wire delay, the restored receiver latency and the manual calibration offset.
 NAV and astronomy times are UTC. The NAV footer shows current time and
 omits seconds when space is tight.
 
@@ -425,12 +425,16 @@ take its place on transmit.
 The UDP client runs independently in STA mode every 64 seconds. It resolves
 one IPv4 upstream, sends mode 3 to port 123 and accepts a matching 48-byte
 mode 4 reply. It estimates UTC from the two server timestamps and the local
-monotonic round trip. It expires after 192 seconds. GNSS, each LoRa peer
+monotonic round trip. It expires after 192 seconds. PPS, NMEA, each LoRa peer
 and the IP client independently estimate phase, rate and covariance against
 the same free-running oscillator. The server ranks live estimates by root
 dispersion plus half the root delay, retaining its current source until a
 challenger improves that estimate by roughly 10% or the source expires.
-With no live source it reports unsynchronized holdover. Remote sources
+A housekeeping check runs on the main loop (normally every 500 ms).
+It reranks once a minute and when availability changes. New observations
+refresh the cached mapping immediately. The UDP request handler copies
+one mapping and checks freshness, so an expired source reports LCL even
+between housekeeping checks. With no live source it reports unsynchronized holdover. Remote sources
 increment stratum and use the upstream IPv4 reference ID. NTP precision
 continues to describe local clock-read resolution. Clients are unauthenticated.
 Use only trusted sources. A network ID and CRC cannot authenticate time.
@@ -484,13 +488,13 @@ Check `reference_id`, `synchronized` and `dispersion_us` on /time_stat.json.
 Before the first UTC observation the reference timestamp is zero, root
 dispersion is maximal and packet times are placeholders based on uptime.
 A positive GSV SNR is a policy heuristic, not proof of receiver time validity.
-The serial cap assumes UTC is valid and may underestimate error during slews.
+The serial cap assumes valid UTC and a stable distribution of receiver delay.
 The reference timestamp tracks the last actual phase correction.
 
 The compact
 JSON is specific to this firmware. UTC is Unix microseconds, while
 `sample_tick_us` and `last_step_tick_us` are monotonic microseconds since
-boot. `phase_resets` includes acquisition. A validated PPS acquisition or a startup NMEA jump over 250 ms
+boot. `phase_resets` includes acquisition. A validated PPS acquisition or an NMEA jump over 250 ms
 records its signed `last_step_us` and invalidates interleaved history.
 `pps_pairs` describes the last sample. The per-source sigma fields
 estimate measurement noise and read zero before the first sample.
@@ -527,7 +531,7 @@ of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sourc
   changed estimate in `clockstate.json` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
-  uncertainty until fresh PPS calibration. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
+  uncertainty. The learned serial delay is applied on the next matching startup. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
 - NTPv3/v4 server mode uses IPv4 and a fixed 16-client Xleave history keyed
   by IP. Send completion approximates stack handoff. Wi-Fi RX and TX
   timestamps are software estimates. Startup measures the smallest positive
@@ -535,13 +539,15 @@ of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sourc
   nearest integer for the precision field. Neither the uncertainty estimate nor hardware capture establishes
   measured UTC accuracy. Leap-second announcements and NTS are unsupported.
 
-## PPS loss and recovery
+## Independent PPS and NMEA clocks
 
-NMEA initializes the calendar and whole second after boot. Before the
-first PPS lock, the existing NMEA filter can discipline phase and frequency.
-Three consecutive matched pulses establish PPS phase immediately and
-invalidate old interleaved timestamps. Only the PPS rate filter (including
-a matching restored checkpoint) seeds the new lock.
+The hardware timer runs freely. Each dated GGA block can produce two
+observations with the same calendar label. Three consecutive plausible
+pulse pairs establish the PPS mapping. A positive GSV signal qualifies
+the serial mapping independently. Each estimator owns its phase, rate and
+uncertainty. Source selection switches whole mappings without feeding one
+filter into another. A handoff can therefore step UTC by the difference
+between mappings. Changes of reference invalidate interleaved history.
 
 PPS measurements use the hardware edge timestamp directly. The estimator
 compares frequency averages over adjacent intervals of 1, 2, 4, ... up to
@@ -563,28 +569,26 @@ NTP dispersion includes frequency uncertainty and integrated walk between
 samples. Three-sigma values are estimates under this model. Abrupt thermal
 changes, correlated delays and bad UTC labels can exceed them.
 
-### NMEA after PPS loss
+### NMEA frequency baseline
 
-- Estimate timestamp scatter robustly from second differences. These
-  cancel a constant phase offset and constant rate at the nominal 1 Hz.
-  A rolling nine-sample median rejects isolated bursts. Gaps over 2.5 s
-  and changes of fix or signal state restart the serial fit.
-- Compare the first stable block against the projected PPS clock. Accept
-  a latency change only if its estimated variance (including the grown
-  PPS uncertainty and median sampling error) improves on the configured
-  prior. Freeze the result for this mode. This avoids learning oscillator
-  drift as receiver delay.
-- Include shared calibration uncertainty and measured receiver jitter in
-  the serial phase budget. A constant delay cancels in frequency, so the
-  serial rate estimate can improve with observation span. Its uncertainty
-  also accounts for oscillator wander. Changing delay can still mimic drift.
-- Compare phase and rate separately on each usable observation. Use only
-  the components with smaller estimated errors at reporting precision. A
-  rate-only update retains holdover and the last phase reference timestamp.
-  When combining estimates with unknown correlation, propagate the upper
-  covariance bound. No fixed timeout or fixed fallback phase floor applies.
-  Keep a 500 ppm slew limit and reject serial epoch slips over 250 ms.
-  No serial correction is made without a recent satellite signal or fix.
+The NMEA clock measures long-term mean frequency with a constant-rate
+Kalman fit. It uses constant memory. A fixed serial delay shifts phase and
+cancels from the slope. The manual offset and restored delay stay fixed
+throughout the run. New PPS calibration measurements go to the checkpoint
+for a future startup. A 1 ms minimum observation sigma limits the influence
+of exceptionally quiet intervals on the frequency fit.
+
+The phase estimate projects the last nine serial offsets to the current
+tick and takes their median. Second differences estimate timestamp noise.
+The configured bias allowance remains in the phase budget. Gaps over
+2.5 seconds clear the short window. Changes of fix quality, loss of PPS
+and reacquisition leave the serial rate history intact. A discrepancy over
+250 ms restarts the fit. Standby and reboot also start a new baseline.
+
+Oscillator temperature changes and aging can make the long-term mean
+differ from the current rate. Changes in receiver delay can mimic drift.
+The fit sigma assumes constant frequency and independent noise. It can
+underestimate the uncertainty of extrapolation during an outage.
 
 ### Reading /time_stat.json
 
@@ -611,20 +615,21 @@ A reads later. The following fields are available for each clock.
   reference errors can cancel in differences, so agreement alone cannot
   establish absolute UTC accuracy.
 
-The existing top-level fields describe the server's selected mapping.
+- `clocks.pps` and `clocks.nmea` expose both references continuously.
+  `clocks.gnss` remains a compatibility alias for the local reference.
+  `selected_clock` identifies `pps`, `nmea`, `lora`, `ntp` or `none`.
+  Check `synchronized` for current validity.
+- `comparisons_ns.nmea_minus_pps` measures the signed phase difference.
+  LoRa and IP each have separate comparisons to both local clocks.
+- `selection_tick_us` records the most recent ranking. `nmea_baseline_us`
+  spans the serial fit. `pps_age_us` is -1 until lock. `rate_walk_ppm2_s`
+  is the PPS estimate of q. The previous mixed-filter handoff fields
+  have been retired.
+- `fit_ppb` and `fit_sigma_ppb` retain fractional ppb for analysis.
+  The operational rate correction still uses integer ppb.
 
-- `pps_age_us` is -1 until lock. `rate_walk_ppm2_s` is the PPS estimate of q.
-- `hold_error_us` and `nmea_error_us` are competing phase error estimates
-  before the latest correction. `nmea_bias_us` is the temporary serial bias
-  subtracted, and `nmea_residual_us` is corrected serial minus predicted UTC.
-- Compare `oscillator_rate_sigma_ppb` with `nmea_rate_sigma_ppb` to see the
-  frequency decision. `nmea_rate_used` reports an update on this observation.
-  `frequency_sigma_ppb` describes the resulting clock. Serial comparison
-  fields appear only for usable fallback samples.
-
-For a bench test, log these fields once per second through PPS loss and
-return. Check the first reacquired `last_step_us` against the previous
-`uncertainty_us`. No home coordinates or network changes are required.
+For a bench test, log both clocks once per second through PPS loss and
+return. Check the NMEA sample count and baseline across both transitions.
 
 ## Host regression tests
 
@@ -632,7 +637,8 @@ Run `sh tests/run.sh` with a C11 compiler. The tests exercise the same portable
 timing component as the firmware, including signal-only service, invalid input,
 calendar conversion, capture rollover, PPS lock and fallback, frequency
 tracking, delayed callbacks, NTP packet fields and Xleave invalidation.
-The hardware drivers still require a board test.
+Run `LONG_TEST=1 sh tests/run.sh` to simulate 90 days of one-second
+NMEA samples with fixed bias and jitter. The hardware drivers still require a board test.
 
 Run `python tests/configure_test.py` for offline CSV conversion tests.
 Run `python tests/usb_test.py` in an activated ESP-IDF environment on Linux

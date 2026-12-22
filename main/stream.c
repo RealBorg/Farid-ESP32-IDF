@@ -40,17 +40,16 @@ void read_block(block_t *b)
     xSemaphoreGive(lock);
 }
 
-void publish_block(const block_t *b)
+void publish_block(const block_t *b, int64_t epoch)
 {
-    mapping_t m = gnss_snapshot();
     position_t nav = b->nav;
     xSemaphoreTake(lock, portMAX_DELAY);
     latest = *b;
     if (nav.quality)
         last_fix = nav;
     xSemaphoreGive(lock);
-    if (nav.quality && (m.source == FIX || m.source == PPS) && m.tick == nav.tick)
-        track_record(nav, m.utc / SECOND);
+    if (nav.quality && epoch)
+        track_record(nav, epoch);
 }
 
 static void disconnect_peer(int *fd)
@@ -178,7 +177,7 @@ void navigation(int page, cJSON *o, position_t *pos)
         }
     }
     if (page == GNSS || page == NAV_STAT) {
-        cJSON_AddNumberToObject(o, "gps_baud", gnss_snapshot().baud);
+        cJSON_AddNumberToObject(o, "gps_baud", nmea_snapshot().baud);
         cJSON_AddNumberToObject(o, "queue_drops", atomic_load(&drops));
         cJSON_AddNumberToObject(o, "tcp_clients", atomic_load(&connected));
     }
