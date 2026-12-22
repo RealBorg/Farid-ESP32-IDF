@@ -36,8 +36,11 @@ typedef struct {
     mapping_t clocks[CLOCK_COUNT];
     unsigned selected, radio, live_mask;
     int64_t now, ranked_at;
+    int32_t nmea_correction_us;
+    uint32_t serial_revision, pulse_sigma_ns;
 } clock_bank_t;
 uint64_t root_distance_us(const mapping_t *m, int64_t tick);
+mapping_t serving_clock(const clock_bank_t *bank, unsigned slot);
 unsigned local_slot(const clock_bank_t *bank, int64_t now);
 void maintain_clocks(clock_bank_t *bank, int64_t now);
 void select_clocks(clock_bank_t *bank, int64_t now);

@@ -50,11 +50,17 @@ static void pair_time(receiver_t *r)
     r->processed_tick = tick;
     bool signal = r->signal >= tick && r->signal - tick <= 2500000;
     source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
+    // Treat solution quality as a provisional noise model, not proof of
+    // UTC validity. A stale GSA cannot qualify a later block.
+    unsigned fix = r->fixed ? r->dimension : 0;
+    r->pps_input_ns = fix == 3 ? 10 : fix == 2 ? 1000000 : signal ? 10000000 : 0;
+    if (!r->pps_input_ns)
+        r->pulse_map.pps_invalid = true;
     int64_t utc = r->date * SECOND + r->frac + r->wire + r->serial_delay + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
     int64_t extra = lag - r->wire - r->frac;
     // Do not assign a buffered sentence to a newer pulse during date parsing.
-    if (edge && src != COARSE && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
+    if (edge && r->pps_input_ns && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
         llabs(extra) <= 250000) {
         int64_t dt = edge - r->paired;
         if (r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
@@ -66,7 +72,8 @@ static void pair_time(receiver_t *r)
         r->paired = edge;
         if (r->pulse_map.pairs == 3) {
             int64_t corr = lag * r->pulse_map.ppb / 1000000000;
-            calibrate(r, extra + corr, tick);
+            if (fix == 3)
+                calibrate(r, extra + corr, tick);
             discipline(r, r->date * SECOND + lag + corr, tick, PPS);
         }
     } else
@@ -124,6 +131,14 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
             fields[count++] = p + 1;
         }
     char *type = buf + 3;
+    if (!strcmp(buf, "$GNGSA")) {
+        if (count < 18 || strlen(fields[2]) != 1 || fields[2][0] < '1' || fields[2][0] > '3')
+            return false;
+        unsigned fix = fields[2][0] - '0';
+        if (fix > r->dimension)
+            r->dimension = fix;
+        return true;
+    }
     if (!strcmp(type, "GSV")) {
         for (int i = 7; i < count; i += 4) {
             int size = strlen(fields[i]);
@@ -153,6 +168,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
     if (!strcmp(buf, "$GNGGA") && count >= 9) {
         if (strlen(fields[6]) != 1 || digits(fields[6], 1) < 0)
             return false;
+        r->dimension = 0;
         r->signal = 0; // GSV belongs to this GGA..TXT block only.
         r->tod = tod;
         r->frac = frac;

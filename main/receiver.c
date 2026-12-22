@@ -1,3 +1,4 @@
+#include "casic.h"
 #include "controls.h"
 #include "ntp_client.h"
 #include "block.h"
@@ -21,7 +22,7 @@
 #include <string.h>
 
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
-static mapping_t selected;
+static mapping_t cached_clock;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
 static activity_t activity;
@@ -37,7 +38,7 @@ static void publish_selection(void)
 {
     unsigned previous_mask = bank.live_mask;
     maintain_clocks(&bank, esp_timer_get_time());
-    mapping_t m = bank.clocks[bank.selected];
+    mapping_t m = serving_clock(&bank, bank.selected);
     if (((previous_mask ^ bank.live_mask) & (1U << bank.selected)) || m.source != last_source ||
         m.upstream != last_peer || m.revision != last_revision) {
         last_source = m.source;
@@ -47,7 +48,7 @@ static void publish_selection(void)
     }
     m.revision = generation;
     portENTER_CRITICAL(&guard);
-    selected = m;
+    cached_clock = m;
     portEXIT_CRITICAL(&guard);
 }
 
@@ -93,7 +94,7 @@ mapping_t nmea_snapshot(void)
 mapping_t gnss_snapshot(void)
 {
     xSemaphoreTake(bank_lock, portMAX_DELAY);
-    mapping_t m = bank.clocks[local_slot(&bank, esp_timer_get_time())];
+    mapping_t m = serving_clock(&bank, local_slot(&bank, esp_timer_get_time()));
     xSemaphoreGive(bank_lock);
     return m;
 }
@@ -116,7 +117,7 @@ mapping_t clock_snapshot(clock_bank_t *copy, activity_t *out)
     if (copy)
         xSemaphoreTake(bank_lock, portMAX_DELAY);
     portENTER_CRITICAL(&guard);
-    mapping_t m = selected;
+    mapping_t m = cached_clock;
     if (out)
         *out = activity;
     portEXIT_CRITICAL(&guard);
@@ -355,6 +356,77 @@ static void finish_block(void)
     pending.nav.tick = 0;
 }
 
+// The USB task is the sole requester. Queue value copies so a late reply
+// cannot access a caller's stack. The UART task owns framing and writes.
+typedef struct {
+    casic_query_t query;
+    int64_t deadline;
+} poll_request_t;
+typedef struct {
+    int64_t deadline;
+    const char *error;
+    uint8_t payload[64];
+    size_t size;
+} poll_result_t;
+static QueueHandle_t requests, results;
+static poll_request_t active;
+static casic_parser_t binary;
+
+const char *gnss_query(const char *name, uint8_t out[64], size_t *size)
+{
+    if (!BOARD_GNSS)
+        return "no GNSS on this board";
+    casic_query_t q = !strcmp(name, "version") ? CASIC_VERSION
+                      : !strcmp(name, "rate")  ? CASIC_RATE
+                      : !strcmp(name, "pps")   ? CASIC_PPS
+                                               : CASIC_COUNT;
+    if (q == CASIC_COUNT)
+        return "unknown GNSS query";
+    if (paused)
+        return "GNSS asleep";
+    poll_request_t req = {q, esp_timer_get_time() + 2 * SECOND};
+    if (xQueueSend(requests, &req, 0) != pdTRUE)
+        return "GNSS busy";
+    poll_result_t result;
+    while (xQueueReceive(results, &result, pdMS_TO_TICKS(2500)) == pdTRUE) {
+        if (result.deadline != req.deadline)
+            continue;
+        if (result.error)
+            return result.error;
+        memcpy(out, result.payload, result.size);
+        *size = result.size;
+        return NULL;
+    }
+    return "GNSS task unavailable";
+}
+
+static void finish_query(const char *error)
+{
+    poll_result_t result = {.deadline = active.deadline, .error = error};
+    if (!error) {
+        result.size = binary.bytes[2];
+        memcpy(result.payload, binary.bytes + 6, result.size);
+    }
+    xQueueOverwrite(results, &result);
+    active.deadline = 0;
+}
+
+static void poll_gnss(bool ready, int64_t now)
+{
+    if (active.deadline && now >= active.deadline) {
+        binary.used = 0;
+        finish_query("CASIC timeout (check gnss rate for binary support)");
+    }
+    if (active.deadline || xQueueReceive(requests, &active, 0) != pdTRUE)
+        return;
+    uint8_t frame[10];
+    if (!ready || active.deadline <= now)
+        finish_query("GNSS UART not ready");
+    else if (!casic_request(active.query, frame) ||
+             uart_write_bytes(UART_NUM_1, frame, sizeof frame) != (int)sizeof frame)
+        finish_query("GNSS UART write failed");
+}
+
 static void uart_task(void *arg)
 {
     uint8_t bytes[512];
@@ -372,6 +444,9 @@ static void uart_task(void *arg)
     int64_t deadline = esp_timer_get_time() + 3500000;
     for (;;) {
         if (paused) {
+            if (active.deadline)
+                finish_query("GNSS asleep");
+            binary.used = 0;
             gpio_set_level(40, 0);
             used = 0;
             memset(&pending, 0, sizeof pending);
@@ -400,6 +475,7 @@ static void uart_task(void *arg)
             deadline = esp_timer_get_time() + 3500000;
             asleep = false;
         }
+        poll_gnss(ready, esp_timer_get_time());
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(fd, &reads);
@@ -421,6 +497,17 @@ static void uart_task(void *arg)
         if (aligned)
             drain_pps();
         for (int i = 0; i < n; i++) {
+            casic_status_t status;
+            if (casic_feed(&binary, bytes[i], active.deadline ? active.query : CASIC_COUNT,
+                           &status)) {
+                if (status == CASIC_OK)
+                    finish_query(NULL);
+                else if (status == CASIC_NACK)
+                    finish_query("receiver rejected CASIC query");
+                else if (status == CASIC_INVALID)
+                    finish_query("invalid CASIC response");
+                continue;
+            }
             if (bytes[i] == '$')
                 used = 0;
             if (used == sizeof line || (!used && bytes[i] != '$'))
@@ -481,6 +568,9 @@ void receiver_start(void)
     start_capture();
     if (!BOARD_GNSS)
         return;
+    requests = xQueueCreate(1, sizeof(poll_request_t));
+    results = xQueueCreate(1, sizeof(poll_result_t));
+    ESP_ERROR_CHECK(requests && results ? ESP_OK : ESP_ERR_NO_MEM);
     receiver.baud = settings.baud;
     receiver.calibration = settings.calibration;
     // Preload output latches before enabling drivers to avoid a reset pulse.

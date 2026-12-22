@@ -22,7 +22,8 @@ typedef struct {
     int16_t fraction_ns;
     double phase_var, phase_rate_cov, rate_var, fit_ppb;
     uint32_t samples;
-    bool calibrated, satellite;
+    bool calibrated, satellite, pps_invalid;
+    uint32_t pps_input_ns; // receiver-only observation sigma, before capture error
     int64_t pps_tick, reference_utc, baseline_us;
     uint32_t nmea_error;
     double walk;
@@ -61,6 +62,8 @@ typedef struct {
     int64_t date, date_tick, gga_tick, gga_edge, processed_tick;
     int tod, frac, wire, bias, baud, calibration;
     bool fixed;
+    unsigned dimension;
+    uint32_t pps_input_ns;
 } receiver_t;
 int64_t capture_us(int64_t origin, uint32_t per_us, uint32_t count, int64_t now);
 int64_t utc_at(mapping_t m, int64_t tick);

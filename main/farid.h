@@ -3,6 +3,7 @@
 #include "settings.h"
 #include "ntp_client.h"
 void receiver_start(void);
+const char *gnss_query(const char *name, uint8_t out[64], size_t *size);
 mapping_t snapshot(void);
 void network_start(void);
 void display_start(void);

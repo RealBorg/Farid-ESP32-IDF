@@ -23,6 +23,7 @@ int main(void)
     mapping_t g = {.tick = SECOND,
                    .utc = 1800000000LL * SECOND,
                    .source = PPS,
+                   .pps_input_ns = 10,
                    .uncertainty = 12,
                    .fraction_ns = 125,
                    .ppb = 100,

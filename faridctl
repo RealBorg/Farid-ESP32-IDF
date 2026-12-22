@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Control FARID via USB Serial/JTAG. Close idf.py monitor before use."""
 import argparse
+import io
 import json
+import math
+import struct
 import os
 from pathlib import Path
 import secrets
@@ -39,6 +42,8 @@ def exchange(port, command, data, output):
             if status == b"ok":
                 return
             if status != b"data":
+                if command == "gnss" and payload:
+                    raise ValueError(bytes.fromhex(payload.decode()).decode())
                 raise ValueError({
                     "upload": "invalid config.json or LittleFS write failed",
                     "config": "config.json unavailable",
@@ -68,12 +73,34 @@ def run(args, command, data=b"", output=None):
         port.close()
 
 
+def gnss(args):
+    output = io.BytesIO()
+    run(args, "gnss", args.query.encode(), output)
+    data = output.getvalue()
+    if len(data) != {"version": 64, "rate": 4, "pps": 16}[args.query]:
+        raise ValueError("unexpected GNSS payload length")
+    if args.query == "version":
+        sw, hw = struct.unpack("<32s32s", data)
+        result = {key: value.split(b"\0", 1)[0].decode("ascii", "replace")
+                  for key, value in (("software", sw), ("hardware", hw))}
+    elif args.query == "rate":
+        result = {"position_interval_ms": struct.unpack_from("<H", data)[0]}
+    else:
+        period, width, mode, polarity, base, source, delay = struct.unpack("<IIBBBBf", data)
+        # Mode and time base codes differ between CASIC revisions.
+        result = dict(interval_us=period, width_us=width, mode=mode, polarity=polarity,
+                      time_base=base, time_source=source,
+                      user_delay_s=delay if math.isfinite(delay) else None, raw=data.hex())
+    print(json.dumps(result))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--port", default=os.environ.get("FARID_PORT", "/dev/ttyACM0"))
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("ls", "reboot", "poweroff", "sendbeacon"):
         sub.add_parser(name)
+    sub.add_parser("gnss").add_argument("query", choices=("version", "rate", "pps"))
     sub.add_parser("sendmessage").add_argument("text")
     sub.add_parser("cat").add_argument("name")
     sub.add_parser("rm").add_argument("name")
@@ -82,7 +109,9 @@ def main():
     cp.add_argument("destination")
     args = parser.parse_args()
     files = {"nav_track.csv": "track", "config.json": "config", "clockstate.json": "clock"}
-    if args.cmd == "sendmessage":
+    if args.cmd == "gnss":
+        gnss(args)
+    elif args.cmd == "sendmessage":
         data = args.text.encode()
         if not 1 <= len(data) <= 249 or b"\0" in data:
             parser.error("message must contain 1..249 UTF-8 bytes")

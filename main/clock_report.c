@@ -33,7 +33,8 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
         snprintf(raw, sizeof raw, "%" PRId64, m->rx_minus_tx_ns);
     if (live)
         snprintf(score, sizeof score, "%" PRIu64, distance);
-    difference(delta, m, bank->clocks + bank->selected, now);
+    mapping_t served = serving_clock(bank, bank->selected);
+    difference(delta, m, &served, now);
     difference(gnss, m, bank->clocks + local_slot(bank, now), now);
     int64_t ns = utc_ns_at(m, now);
     return snprintf(
@@ -67,7 +68,7 @@ static bool send_clock(const clock_bank_t *bank, unsigned i, const char *key, bo
 
 bool clock_report(const clock_bank_t *bank, report_sink_t send, void *ctx)
 {
-    char buf[512], lg[32], ng[32], ln[32], np[32], lp[32], ipps[32], ls[32], is[32];
+    char buf[640], lg[32], ng[32], ln[32], np[32], lp[32], ipps[32], ls[32], is[32];
     unsigned local = local_slot(bank, bank->now);
     const mapping_t *gnss = bank->clocks + local, *radio = bank->clocks + bank->radio;
     const mapping_t *ip = bank->clocks + IP_SLOT, *pps = bank->clocks + PPS_SLOT,
@@ -80,15 +81,19 @@ bool clock_report(const clock_bank_t *bank, report_sink_t send, void *ctx)
     difference(ipps, ip, pps, bank->now);
     difference(ls, radio, serial, bank->now);
     difference(is, ip, serial, bank->now);
+    char input[24] = "null";
+    if (pps->pps_input_ns && fresh(*pps, bank->now))
+        snprintf(input, sizeof input, "%" PRIu32, pps->pps_input_ns);
     int n = snprintf(
         buf, sizeof buf,
+        ",\"pps_input_sigma_ns\":%s,\"nmea_correction_us\":%" PRId32
         ",\"selected_clock\":\"%s\",\"comparison_tick_us\":%" PRId64
         ",\"selection_tick_us\":%" PRId64 ","
         "\"comparisons_ns\":{\"lora_minus_gnss\":%s,\"ntp_minus_gnss\":%s,\"lora_minus_ntp\":%s,"
         "\"nmea_minus_pps\":%s,\"lora_minus_pps\":%s,\"ntp_minus_pps\":%s,"
         "\"lora_minus_nmea\":%s,\"ntp_minus_nmea\":%s},\"clocks\":{",
-        clock_kind(bank->clocks + bank->selected), bank->now, bank->ranked_at, lg, ng, ln, np, lp,
-        ipps, ls, is);
+        input, bank->nmea_correction_us, clock_kind(bank->clocks + bank->selected), bank->now,
+        bank->ranked_at, lg, ng, ln, np, lp, ipps, ls, is);
     if (n < 0 || (size_t)n >= sizeof buf || !send(ctx, buf, n))
         return false;
     const char *names[] = {"gnss", "pps", "nmea", "ntp", "lora"};

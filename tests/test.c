@@ -61,6 +61,7 @@ static void lock(void)
             pulse(&r, edge);
         snprintf(buf, sizeof buf, "GNGGA,00000%d.000,4800,N,01600,E,1,08,1.0,12,M,,M,,", i);
         assert(feed(&r, buf, edge + 80000));
+        assert(feed(&r, "GNGSA,A,3,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", edge + 85000));
         snprintf(buf, sizeof buf, "GNZDA,00000%d,29,02,2024", i);
         assert(feed(&r, buf, edge + 300000));
         assert(feed(&r, buf, edge + 310000));
@@ -82,6 +83,7 @@ static void concurrent(void)
         char buf[128];
         snprintf(buf, sizeof buf, "GNGGA,0000%02d.000,4800,N,01600,E,1,08,1.0,12,M,,M,,", i);
         assert(feed(&r, buf, edge + 80000));
+        assert(feed(&r, "GNGSA,A,3,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", edge + 85000));
         assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", edge + 90000));
         snprintf(buf, sizeof buf, "GNZDA,0000%02d,29,02,2024", i);
         assert(feed(&r, buf, edge + 100000));
@@ -93,6 +95,47 @@ static void concurrent(void)
     }
     assert(r.pulse_map.revision == 2 && r.nmea_map.revision == 1);
     assert(r.pulse_map.latency > 70000 && r.nmea_map.utc - r.pulse_map.utc < -70000);
+}
+static void quality(void)
+{
+    receiver_t r = {.bias = 45000, .baud = 115200};
+    pulse(&r, SECOND);
+    for (int i = 1; i <= 9; i++) {
+        int64_t edge = (i + 1) * SECOND;
+        pulse(&r, edge);
+        char buf[128];
+        snprintf(buf, sizeof buf, "GNGGA,00000%d.000,4800,N,01600,E,%d,08,1.0,12,M,,M,,", i,
+                 i >= 4 && i <= 6);
+        assert(feed(&r, buf, edge + 80000));
+        if (i == 4 || i == 6)
+            assert(feed(&r, "GNGSA,A,2,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", edge + 82000));
+        if (i == 5)
+            assert(feed(&r, "GNGSA,A,3,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", edge + 82000));
+        if (i != 8)
+            assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", edge + 85000));
+        snprintf(buf, sizeof buf, "GNZDA,00000%d,29,02,2024", i);
+        assert(feed(&r, buf, edge + 90000));
+        mapping_t m = r.pulse_map;
+        if (i == 3 || i == 7)
+            assert(m.pps_input_ns == 10000000 && m.uncertainty >= 30000);
+        if (i == 4 || i == 6)
+            assert(m.pps_input_ns == 1000000 && m.uncertainty >= 3000);
+        if (i == 5)
+            assert(m.pps_input_ns == 10 && m.uncertainty < 100 && m.calibrated);
+        if (i >= 8) {
+            assert(m.samples == 5 && !fresh(m, edge + 90000));
+            assert(!strcmp(ntp_reference(&m, edge + 90000), "LCL"));
+        }
+    }
+    // A weak pulse has much less influence on phase than a strong one.
+    receiver_t a = {.pps_input_ns = 10}, b;
+    for (int i = 1; i <= 10; i++)
+        discipline(&a, 1700000000LL * SECOND + i * SECOND, i * SECOND, PPS);
+    b = a;
+    b.pps_input_ns = 10000000;
+    discipline(&a, 1700000011LL * SECOND + 100, 11 * SECOND, PPS);
+    discipline(&b, 1700000011LL * SECOND + 100, 11 * SECOND, PPS);
+    assert(llabs(b.pulse_map.phase_correction_ns) < llabs(a.pulse_map.phase_correction_ns));
 }
 static void filter(void)
 {
@@ -275,6 +318,7 @@ int main(void)
     acquisition();
     configured_uart();
     lock();
+    quality();
     filter();
     discontinuity();
     concurrent();

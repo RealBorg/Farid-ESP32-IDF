@@ -31,15 +31,13 @@ void measure_precision(int64_t (*read_tick)(void))
 
 const char *ntp_reference(const mapping_t *m, int64_t tick)
 {
-    if ((m->source == RADIO_TIME || m->source == IP_TIME) && fresh(*m, tick))
-        return m->source == RADIO_TIME ? "LoRa" : "NTP";
-    if (m->source && tick >= m->tick && tick - m->tick <= 2 * SECOND) {
-        if (m->source == PPS)
-            return "PPS";
-        if (m->satellite)
-            return "NMEA";
-    }
-    return "LCL";
+    if (!fresh(*m, tick))
+        return "LCL";
+    if (m->source == RADIO_TIME)
+        return "LoRa";
+    if (m->source == IP_TIME)
+        return "NTP";
+    return m->source == PPS ? "PPS" : "NMEA";
 }
 
 // Round up and saturate the unsigned NTP 16.16 field on long outages.

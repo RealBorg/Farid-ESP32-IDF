@@ -68,6 +68,20 @@ bool send_text(const char *data)
 {
     return !strcmp(data, "hello §");
 }
+const char *gnss_query(const char *name,uint8_t out[64],size_t *len)
+{
+    if(!BOARD_GNSS) return "no GNSS on this board";
+    memset(out,0,64);
+    if(!strcmp(name,"rate")){
+        out[0]=0xe8;out[1]=3;*len=4;
+    } else if(!strcmp(name,"version")){
+        memcpy(out,"FW",2);memcpy(out+32,"HW",2);*len=64;
+    } else {
+        const uint8_t sample[]={0x40,0x42,15,0,0xa0,0x86,1,0,3};
+        memcpy(out,sample,sizeof sample);*len=16;
+    }
+    return NULL;
+}
 bool send_beacon(void)
 {
     return true;

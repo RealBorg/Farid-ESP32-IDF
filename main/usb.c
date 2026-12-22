@@ -172,6 +172,15 @@ static void usb_task(void *arg)
             ok = tracks_export(send_data, NULL);
         } else if (!strcmp(cmd, "clear")) {
             ok = tracks_clear();
+        } else if (!strcmp(cmd, "gnss")) {
+            uint8_t buf[64];
+            size_t len = 0;
+            const char *err = gnss_query(data, buf, &len);
+            if (err) {
+                usb_reply("error", err, strlen(err));
+                continue;
+            }
+            ok = send_data(NULL, (const char *)buf, len);
         } else if (!strcmp(cmd, "sendmessage")) {
             ok = send_text(data);
         } else if (!strcmp(cmd, "sendbeacon")) {

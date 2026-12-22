@@ -73,6 +73,8 @@ for page in pages + ["gnss"]:
         assert data["rate_walk_ppm2_s"] >= 0
         assert data["comparison_tick_us"] >= data["selection_tick_us"]
         assert "nmea_minus_pps" in data["comparisons_ns"]
+        assert data["pps_input_sigma_ns"] in (None, 10, 1000000, 10000000)
+        assert abs(data["nmea_correction_us"]) < 250000
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 for path in ("nav_track.csv", "track.csv"):
     track = fetch(path)

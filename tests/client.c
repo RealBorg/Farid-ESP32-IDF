@@ -82,6 +82,49 @@ static void test_radio(void)
     assert(!strcmp(clock_source(s.map, 98 * SECOND), "HOLDOVER"));
 }
 
+static void handoff(void)
+{
+    for (int i = -1; i <= 1; i++) {
+        int64_t bias = i ? i * 30000 : SECOND;
+        clock_bank_t b = {0};
+        mapping_t *p = b.clocks + PPS_SLOT, *s = b.clocks + NMEA_SLOT;
+        *p = (mapping_t){
+            .source = PPS, .tick = SECOND, .utc = 1700000000LL * SECOND, .uncertainty = 2};
+        *s = (mapping_t){.source = SIGNAL,
+                         .satellite = true,
+                         .tick = SECOND,
+                         .utc = p->utc + bias,
+                         .reference_utc = p->utc + bias,
+                         .uncertainty = 45000,
+                         .revision = 1};
+        maintain_clocks(&b, SECOND);
+        assert(b.selected == PPS_SLOT);
+        s->utc += 3 * SECOND;
+        s->tick += 3 * SECOND;
+        s->reference_utc = s->utc;
+        maintain_clocks(&b, 4 * SECOND);
+        assert(b.selected == NMEA_SLOT);
+        mapping_t served = serving_clock(&b, b.selected);
+        assert(served.utc == served.reference_utc && s->utc == p->utc + 3 * SECOND + bias);
+        if (!i) {
+            assert(!b.nmea_correction_us);
+            continue;
+        }
+        assert(utc_at(served, 4 * SECOND) == utc_at(*p, 4 * SECOND));
+        s->utc += SECOND + 7;
+        s->tick += SECOND;
+        maintain_clocks(&b, 5 * SECOND);
+        assert(serving_clock(&b, NMEA_SLOT).utc == served.utc + SECOND + 7);
+        s->satellite = false;
+        maintain_clocks(&b, 5 * SECOND);
+        assert(b.selected == NMEA_SLOT && b.nmea_correction_us == -bias);
+        assert(!strcmp(ntp_reference(s, 5 * SECOND), "LCL"));
+        s->satellite = true;
+        s->revision++;
+        maintain_clocks(&b, 5 * SECOND);
+        assert(!b.nmea_correction_us);
+    }
+}
 int main(void)
 {
     uint8_t p[8];
@@ -147,6 +190,7 @@ int main(void)
     bank.clocks[RADIO_SLOT].valid_until = bank.clocks[IP_SLOT].valid_until = 65 * SECOND;
     maintain_clocks(&bank, 66 * SECOND);
     assert(bank.selected == NMEA_SLOT);
+    handoff();
     test_udp();
     test_radio();
     puts("FARID IP and interleaved LoRa tests passed");

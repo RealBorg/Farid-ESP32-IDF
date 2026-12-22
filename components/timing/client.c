@@ -249,6 +249,18 @@ unsigned local_slot(const clock_bank_t *b, int64_t now)
     return p->tick > s->tick ? PPS_SLOT : NMEA_SLOT;
 }
 
+// Only serve the aligned copy. Raw observations and the independent
+// long-baseline NMEA estimator stay available for comparison.
+mapping_t serving_clock(const clock_bank_t *b, unsigned slot)
+{
+    mapping_t m = b->clocks[slot];
+    if (slot == NMEA_SLOT && b->nmea_correction_us) {
+        m.utc += b->nmea_correction_us;
+        m.reference_utc += b->nmea_correction_us;
+    }
+    return m;
+}
+
 // Called by producers and periodic housekeeping, never by a reader.
 void maintain_clocks(clock_bank_t *b, int64_t now)
 {
@@ -256,8 +268,29 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
     for (unsigned i = 0; i < CLOCK_COUNT; i++)
         if (fresh(b->clocks[i], now))
             mask |= 1U << i;
-    if (!b->ranked_at || now - b->ranked_at >= 60 * SECOND || mask != b->live_mask ||
+    const mapping_t *p = &b->clocks[PPS_SLOT], *s = &b->clocks[NMEA_SLOT];
+    unsigned old = b->selected;
+    bool new_serial = s->revision != b->serial_revision;
+    if (!b->ranked_at || p->pps_input_ns != b->pulse_sigma_ns ||
+        now - b->ranked_at >= 60 * SECOND || mask != b->live_mask ||
         (!mask && !b->clocks[b->selected].source && b->clocks[NMEA_SLOT].source))
         select_clocks(b, now);
+    // With no reference, coast on the incumbent instead of jumping to
+    // an unrelated stale mapping merely because it has a newer tick.
+    if (!mask && b->clocks[old].source)
+        b->selected = old;
+    bool loss = (b->live_mask & (1U << PPS_SLOT)) && !(mask & (1U << PPS_SLOT));
+    bool handoff = old == PPS_SLOT && b->selected == NMEA_SLOT;
+    if (new_serial || (fresh(*p, now) && b->selected != NMEA_SLOT))
+        b->nmea_correction_us = 0;
+    // Align once at handoff, then freeze. Never bridge an epoch slip,
+    // a stale PPS anchor, or a discontinuity of the serial clock.
+    if ((handoff || (loss && !b->nmea_correction_us)) && !new_serial && fresh(*s, now) &&
+        p->source == PPS && now >= p->tick && now - p->tick <= 4 * SECOND) {
+        int64_t delta = utc_at(*p, now) - utc_at(*s, now);
+        b->nmea_correction_us = llabs(delta) < SECOND / 4 ? (int32_t)delta : 0;
+    }
+    b->serial_revision = s->revision;
+    b->pulse_sigma_ns = p->pps_input_ns;
     b->live_mask = mask;
 }

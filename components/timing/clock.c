@@ -26,7 +26,7 @@ const char *clock_source(mapping_t m, int64_t now)
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return !fresh(m, now) ? "HOLDOVER" : m.source == RADIO_TIME ? "LoRa" : "NTP";
     static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
-    if ((m.source && now - m.tick > 2 * SECOND) ||
+    if (m.pps_invalid || (m.source && now - m.tick > 2 * SECOND) ||
         (m.source >= SIGNAL && m.source < PPS && !m.satellite))
         return "HOLDOVER";
     return names[m.source];
@@ -36,8 +36,8 @@ bool fresh(mapping_t m, int64_t t)
 {
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return t >= m.tick && t <= m.valid_until;
-    return (m.source == PPS || (m.source >= SIGNAL && m.satellite)) && t >= m.tick &&
-           t - m.tick <= 2 * SECOND;
+    return !m.pps_invalid && (m.source == PPS || (m.source >= SIGNAL && m.satellite)) &&
+           t >= m.tick && t - m.tick <= 2 * SECOND;
 }
 
 // Quantization variance of a timestamp with one-microsecond resolution.
@@ -261,17 +261,34 @@ static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
                     offset + tick + llround((tick - edge) * rate / 1e6) - utc_at(*m, tick));
         p->tick = 0;
     }
-    double noise = observe_walk(r, edge, offset, reset);
+    // Estimate oscillator wander from precise edges only. Including weak
+    // fixes here would turn receiver phase noise into persistent drift.
+    double input = r->pps_input_ns / 1000.;
+    double noise = TICK_VAR;
+    if (input <= 1)
+        noise = observe_walk(r, edge, offset, reset);
+    else {
+        r->consecutive = 0;
+        if (!r->walk)
+            r->walk = 9 * TICK_VAR;
+    }
+    noise += square(input);
     observe(p, edge, offset, noise, r->walk, rate, var);
     // Publish at GGA time for track association. Keep the fit at the edge.
     clock_fit_t projected = *p;
     predict(&projected, tick, r->walk);
     projected.xx += TICK_VAR + r->alignment_variance;
     clock_publish(m, &projected, prior, m->ppb);
+    m->pps_input_ns = r->pps_input_ns;
+    m->pps_invalid = false;
+    // The classification may include persistent time bias. Do not let
+    // repeated weak observations average away the advertised error floor.
+    if (m->uncertainty < 3 * input)
+        m->uncertainty = bound(3 * input);
     m->walk = r->walk;
     m->pps_tick = edge;
     m->pps_sigma = bound(sqrt(noise));
-    m->calibrated = r->cal_tick != 0;
+    m->calibrated = r->cal_tick != 0 && input <= 1;
     m->latency = lround(r->delay);
 }
 

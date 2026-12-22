@@ -122,6 +122,9 @@ the command. Only one program should use the port at a time.
 ./faridctl rm nav_track.csv
 ./faridctl sendmessage "text"
 ./faridctl sendbeacon
+./faridctl gnss rate
+./faridctl gnss version
+./faridctl gnss pps
 ./faridctl reboot
 ./faridctl poweroff
 ```
@@ -539,6 +542,25 @@ of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sourc
   nearest integer for the precision field. Neither the uncertainty estimate nor hardware capture establishes
   measured UTC accuracy. Leap-second announcements and NTS are unsupported.
 
+## Read-only L76K diagnostics
+
+On a V4 with the GNSS UART running, close the serial monitor and start with
+`./faridctl gnss rate`. Each command sends one zero-payload CASIC poll via
+the existing UART task. Replies go to USB as JSON. No query resets the
+receiver, writes settings, changes pulse output or flushes NMEA data.
+
+| Command | CASIC class and ID | Result |
+|---|---|---|
+| `gnss rate` | CFG-RATE 06 04 | Positioning interval in ms, usually 1000 |
+| `gnss version` | MON-VER 0A 04 | Software and hardware strings |
+| `gnss pps` | CFG-TP 06 03 | Period and width in µs, mode, polarity, time base, time source, delay in seconds and raw hex payload |
+
+CFG-RATE is the documented L76K control query. MON-VER and CFG-TP come
+from the broader CASIC protocol and may be unsupported. Mode and time
+base codes vary by firmware. A negative acknowledgement indicates rejection.
+A timeout after two seconds is inconclusive, especially if CFG-RATE also
+times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
+
 ## Independent PPS and NMEA clocks
 
 The hardware timer runs freely. Each dated GGA block can produce two
@@ -546,8 +568,31 @@ observations with the same calendar label. Three consecutive plausible
 pulse pairs establish the PPS mapping. A positive GSV signal qualifies
 the serial mapping independently. Each estimator owns its phase, rate and
 uncertainty. Source selection switches whole mappings without feeding one
-filter into another. A handoff can therefore step UTC by the difference
-between mappings. Changes of reference invalidate interleaved history.
+filter into another. Changes of reference invalidate interleaved history.
+
+The receiver classifies each dated block using its highest GNGSA dimension,
+GGA fix validity and GSV signal evidence. These provisional one-sigma inputs
+are assumptions for testing. They cannot establish actual pulse accuracy.
+
+| Evidence | Assumed PPS sigma |
+|---|---:|
+| No qualifying fix or positive GSV signal | Unknown, ignore pulse and withdraw PPS |
+| Positive GSV SNR without a qualifying fix | 10 ms |
+| Valid GGA and 2D GSA | 1 ms |
+| Valid GGA and 3D GSA | 10 ns |
+
+The filter adds receiver variance to edge noise. Capture rounding and
+alignment contribute additional uncertainty. NTP dispersion retains at
+least three times the receiver sigma. Only 3D observations update oscillator
+wander and receiver latency calibration. Quality changes trigger reranking.
+
+On PPS loss with live NMEA, the firmware projects both mappings to the
+handoff tick and adds their signed difference to the served NMEA copy.
+It freezes the correction without changing either fit or reducing NMEA
+dispersion. The PPS anchor must be at most four seconds old, the serial
+fit must be continuous and the difference must be below 250 ms. A reset
+of the serial fit clears the correction. With no valid source the server
+coasts unsynchronized. Other handoffs and subsequent jitter can still step UTC.
 
 PPS measurements use the hardware edge timestamp directly. The estimator
 compares frequency averages over adjacent intervals of 1, 2, 4, ... up to
@@ -615,6 +660,10 @@ A reads later. The following fields are available for each clock.
   reference errors can cancel in differences, so agreement alone cannot
   establish absolute UTC accuracy.
 
+- `pps_input_sigma_ns` shows the assumed receiver noise for the current
+  PPS sample or null. `nmea_correction_us` is the signed adjustment to the
+  served serial copy. The top-level UTC includes the adjustment when NMEA
+  wins. Per-clock UTC and pairwise differences retain the original fits.
 - `clocks.pps` and `clocks.nmea` expose both references continuously.
   `clocks.gnss` remains a compatibility alias for the local reference.
   `selected_clock` identifies `pps`, `nmea`, `lora`, `ntp` or `none`.

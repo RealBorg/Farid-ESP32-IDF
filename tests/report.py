@@ -5,6 +5,8 @@ empty, live, stale = map(json.loads, sys.stdin)
 assert empty["selected_clock"] == "none"
 assert not any(empty["clocks"].values())
 assert not empty["lora_peers"]
+assert live["pps_input_sigma_ns"]==10 and stale["pps_input_sigma_ns"] is None
+assert live["nmea_correction_us"]==0
 assert live["selected_clock"] == "pps"
 assert live["comparison_tick_us"] == 2000000
 assert live["clocks"]["gnss"]["utc_ns"] == 225
