@@ -11,10 +11,10 @@
 #include "track_file.h"
 
 // The GNSS task never waits for flash or HTTP. Only one file operation at a
-// time may use the snapshot. Sequence numbers keep saved rows out of exports.
-static point_t *ring, *copy;
+// time may use the snapshot. The ring contains only unsaved records.
+static track_buffer_t ram;
+static point_t *copy;
 static SemaphoreHandle_t memory, file;
-static unsigned points, saved;
 static bool mounted;
 
 static bool blank_partition(void)
@@ -38,10 +38,12 @@ void tracks_init(void)
 {
     memory = xSemaphoreCreateMutex();
     file = xSemaphoreCreateMutex();
-    ring = heap_caps_malloc(2 * CAPACITY * sizeof *ring, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    point_t *ring =
+        heap_caps_malloc(2 * CAPACITY * sizeof *ring, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!ring)
         ring = malloc(2 * CAPACITY * sizeof *ring);
     ESP_ERROR_CHECK(memory && file && ring ? ESP_OK : ESP_ERR_NO_MEM);
+    ram.data = ring;
     copy = ring + CAPACITY;
     esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks"};
     mounted = esp_vfs_littlefs_register(&cfg) == ESP_OK;
@@ -56,8 +58,7 @@ void tracks_init(void)
 void track_record(position_t nav, int64_t sec)
 {
     xSemaphoreTake(memory, portMAX_DELAY);
-    if (!points || sec - ring[(points - 1) % CAPACITY].sec >= INTERVAL)
-        ring[points++ % CAPACITY] = (point_t){sec, nav.lat, nav.lon, nav.alt};
+    buffer_record(&ram, (point_t){sec, nav.lat, nav.lon, nav.alt});
     xSemaphoreGive(memory);
 }
 
@@ -65,13 +66,12 @@ void track_status(cJSON *o)
 {
     point_t recent[6];
     xSemaphoreTake(memory, portMAX_DELAY);
-    unsigned n = points < CAPACITY ? points : CAPACITY;
+    unsigned n = ram.count;
     for (unsigned i = 0; i < 6 && i < n; i++)
-        recent[i] = ring[(points - 1 - i) % CAPACITY];
-    unsigned pending = points - saved;
+        recent[i] = ram.data[(ram.next - 1 - i) % CAPACITY];
     xSemaphoreGive(memory);
     cJSON_AddNumberToObject(o, "points", n);
-    cJSON_AddNumberToObject(o, "unsaved", pending < n ? pending : n);
+    cJSON_AddNumberToObject(o, "unsaved", n);
     cJSON_AddBoolToObject(o, "mounted", mounted);
     cJSON_AddNumberToObject(o, "interval_s", INTERVAL);
     if (n)
@@ -90,8 +90,9 @@ void track_status(cJSON *o)
 static unsigned pending_copy(unsigned *end)
 {
     xSemaphoreTake(memory, portMAX_DELAY);
-    *end = points;
-    unsigned n = copy_pending(copy, ring, points, saved);
+    if (end)
+        *end = ram.next;
+    unsigned n = buffer_copy(&ram, copy);
     xSemaphoreGive(memory);
     return n;
 }
@@ -116,7 +117,7 @@ bool tracks_flush_locked(void)
     bool ok = append_track(TRACK_PATH, copy, n);
     if (ok) {
         xSemaphoreTake(memory, portMAX_DELAY);
-        saved = end;
+        buffer_saved(&ram, end);
         xSemaphoreGive(memory);
     }
     note(ok ? "Saved %u points" : "Track save failed (%u)", n);
@@ -129,7 +130,7 @@ esp_err_t track_delete(httpd_req_t *req)
     bool ok = mounted && clear_track(TRACK_PATH);
     if (ok) {
         xSemaphoreTake(memory, portMAX_DELAY);
-        saved = points = 0;
+        ram = (track_buffer_t){.data = ram.data};
         xSemaphoreGive(memory);
     }
     xSemaphoreGive(file);
@@ -146,8 +147,7 @@ static bool send_csv(void *req, const char *data, size_t len)
 esp_err_t track_csv(httpd_req_t *req)
 {
     xSemaphoreTake(file, portMAX_DELAY);
-    unsigned end;
-    unsigned n = pending_copy(&end);
+    unsigned n = pending_copy(NULL);
     httpd_resp_set_type(req, "text/csv");
     bool ok = export_track(mounted ? TRACK_PATH : NULL, copy, n, send_csv, req);
     xSemaphoreGive(file);

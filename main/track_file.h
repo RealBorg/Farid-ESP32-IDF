@@ -12,7 +12,14 @@ typedef struct {
 } point_t;
 
 typedef bool (*csv_sink_t)(void *, const char *, size_t);
-unsigned copy_pending(point_t *copy, const point_t *ring, unsigned points, unsigned saved);
+typedef struct {
+    point_t *data;
+    unsigned next, count;
+    int64_t last_sec;
+} track_buffer_t;
+void buffer_record(track_buffer_t *b, point_t p);
+unsigned buffer_copy(const track_buffer_t *b, point_t *out);
+void buffer_saved(track_buffer_t *b, unsigned end);
 bool append_track(const char *path, const point_t *copy, unsigned n);
 bool export_track(const char *path, const point_t *copy, unsigned n, csv_sink_t send, void *ctx);
 bool clear_track(const char *path);

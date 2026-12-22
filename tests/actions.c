@@ -20,10 +20,12 @@ int main(int argc, char **argv)
     assert(argc == 2);
     const char *path = argv[1];
     enum action items[8];
-    assert(menu_items(items, false, false) == 7);
+    assert(menu_items(items, false, false, true) == 7);
     assert(items[0] == BEACON && items[1] == AP_ON && items[2] == STA_ON && items[6] == BACK);
-    assert(menu_items(items, true, false) == 7 && items[1] == STA_ON && items[2] == WIFI_OFF);
-    assert(menu_items(items, false, true) == 7 && items[1] == AP_ON && items[2] == WIFI_OFF);
+    assert(menu_items(items, true, false, true) == 7 && items[1] == STA_ON && items[2] == WIFI_OFF);
+    assert(menu_items(items, false, true, true) == 7 && items[1] == AP_ON && items[2] == WIFI_OFF);
+    assert(menu_items(items, false, false, false) == 6 && items[1] == STA_ON);
+    assert(menu_items(items, false, true, false) == 6 && items[1] == WIFI_OFF);
     char text[80];
     assert(beacon_text(text, sizeof text, 1797899946123456LL, 48.168466, 16.372174));
     assert(!strcmp(text, "§2026-12-22T00:39:06.123456Z 48.168466N 16.372174E"));
@@ -33,27 +35,37 @@ int main(int argc, char **argv)
     assert(carrier_word(18) == 0x36400000 && carrier_word(80) == 930u << 20);
     assert(!long_symbols(10, 0) && long_symbols(11, 0) && long_symbols(12, 1) &&
            !long_symbols(12, 2));
-    unsigned points = 0, saved = 0;
+    track_buffer_t ram = {.data = ring};
+    int64_t sec = 1700000000;
     for (unsigned day = 0; day < 31; day++) {
-        for (unsigned i = 0; i < CAPACITY; i++) {
-            ring[points % CAPACITY] =
-                (point_t){1700000000LL + points * 60, -89.1234567, -179.1111111, 12345.6};
-            points++;
-        }
-        unsigned n = copy_pending(copy, ring, points, saved);
+        for (unsigned i = 0; i < CAPACITY; i++, sec += INTERVAL)
+            buffer_record(&ram, (point_t){sec, -89.1234567, -179.1111111, 12345.6});
+        unsigned n = buffer_copy(&ram, copy);
         assert(n == 1440 && append_track(path, copy, n));
-        saved = points;
-        assert(!copy_pending(copy, ring, points, saved) && append_track(path, copy, 0));
+        buffer_saved(&ram, ram.next);
+        assert(!ram.count && !buffer_copy(&ram, copy));
+        buffer_record(&ram, (point_t){sec - 1, 1, 2, 3});
+        assert(!ram.count && append_track(path, copy, 0));
     }
     struct stat st;
     assert(stat(path, &st) == 0 && st.st_size < 12 * 1024 * 1024);
     printf("31 days of CSV: %ld bytes\n", (long)st.st_size);
-    ring[points++ % CAPACITY] = (point_t){1800000000, 1, 2, 3};
-    assert(copy_pending(copy, ring, points, saved) == 1 && copy[0].sec == 1800000000);
-    assert(export_track(path, copy, 1, count_rows, NULL) && rows == points + 1);
+    buffer_record(&ram, (point_t){sec, 1, 2, 3});
+    assert(buffer_copy(&ram, copy) == 1 && copy[0].sec == sec);
+    assert(export_track(path, copy, 1, count_rows, NULL) && rows == 31 * CAPACITY + 2);
+    assert(!append_track("/dev/null/invalid", copy, 1) && ram.count == 1);
+    unsigned end = ram.next;
+    buffer_record(&ram, (point_t){sec + INTERVAL, 4, 5, 6});
+    assert(append_track(path, copy, 1));
+    buffer_saved(&ram, end);
+    assert(buffer_copy(&ram, copy) == 1 && copy[0].sec == sec + INTERVAL);
+    rows = 0;
+    assert(export_track(path, copy, 1, count_rows, NULL) && rows == 31 * CAPACITY + 3);
     assert(clear_track(path) && clear_track(path));
     rows = 0;
     assert(export_track(path, copy, 0, count_rows, NULL) && rows == 1);
-    assert(copy_pending(copy, ring, points, 0) == CAPACITY && copy[CAPACITY - 1].sec == 1800000000);
+    for (unsigned i = 2; i <= CAPACITY + 1; i++)
+        buffer_record(&ram, (point_t){sec + i * INTERVAL, 1, 2, 3});
+    assert(buffer_copy(&ram, copy) == CAPACITY && copy[0].sec == sec + 2 * INTERVAL);
     puts("FARID actions and CSV tests passed");
 }

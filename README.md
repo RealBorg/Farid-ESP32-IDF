@@ -151,19 +151,27 @@ after 20 seconds. The first press after OLED timeout only wakes the screen.
 | Action | Behavior |
 | --- | --- |
 | SEND BEACON | Queue a plaintext LoRa beacon with fresh position and time. |
-| ENABLE WIFI AP | Start a WPA2-PSK access point with DHCP. Hidden in AP mode. |
+| ENABLE WIFI AP | Start a WPA2-PSK access point with DHCP. Hidden when active or unconfigured. |
 | ENABLE WIFI STA | Connect to the provisioned network. Hidden while STA is running. |
 | DISABLE WIFI | Stop the active interface. Hidden while stopped. |
-| SAVE TRACKING | Append unsaved points to LittleFS. |
+| SAVE TRACKING | Append the RAM track to LittleFS and clear the saved batch. |
 | STANDBY | Stop Wi-Fi, turn off the screen, sleep the SX1262 and pull GNSS WAKE low. Light sleep retains the track in RAM. |
 | POWER OFF | Shut down GNSS, OLED and radio power, then enter deep sleep. |
 | BACK | Close the menu. |
 
-AP and STA share the configured `ssid`, `password` and static `ip`. The AP
-uses its own IP as gateway and defaults to 192.168.4.1 if `ip` is empty.
-Use a WPA2 passphrase. Empty passwords cannot start an AP. Remember that
-the AP advertises the same SSID as the station network. A manual Wi-Fi
-choice overrides HOME until reboot.
+AP and STA share the configured `ssid`, `password`, static `ip` and `netmask`.
+AP mode requires a static IP and WPA2 credentials. Leaving `ip` empty keeps
+the station on DHCP and disables AP mode. A manual Wi-Fi choice overrides
+HOME until reboot.
+
+For example, provision the board at 192.168.1.106. At home the phone and
+board use your access point. Away from home, choose ENABLE WIFI AP on the
+board. It keeps 192.168.1.106 and serves DHCP to clients on the same subnet.
+Leave Android on DHCP. Join the saved network if it does not reconnect,
+and accept staying connected without Internet if prompted. Open
+`http://192.168.1.106/lora_send` in either location. For HTTP transmission
+enable `CONFIG_FARID_LORA_TX` in menuconfig before building. Choose ENABLE
+WIFI STA to return to the home network.
 
 Release USER after choosing either sleep action. Press USER again to wake.
 Standby restores the Wi-Fi policy and page and reacquires GNSS time with a
@@ -231,7 +239,9 @@ NAV TRACK displays the six latest waypoints, newest first. The first valid
 dated fix starts a 1,440-point RAM ring (24 hours at one point per minute).
 Oldest points are overwritten when full. Use SAVE TRACKING or an autosave
 interval comfortably below 24 hours to keep longer tracks. The file is
-appended in place. A 31-day example with 44,640 points uses about 2 MiB.
+appended in place. After a successful save, NAV TRACK shows only points
+recorded since the saved batch. A failed save retains the RAM track.
+Saving does not restart the one-minute sampling interval. A 31-day example with 44,640 points uses about 2 MiB.
 The filesystem does not rotate or overwrite old files when full.
 
 GET `/nav_track.csv` or `/track.csv` streams the saved file followed by the

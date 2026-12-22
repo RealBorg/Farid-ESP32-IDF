@@ -110,6 +110,11 @@ enum link_mode network_policy(void)
 {
     return policy;
 }
+bool ap_available(void)
+{
+    return ap != NULL;
+}
+
 bool wifi_enabled(void)
 {
     return active != LINK_OFF;
@@ -121,7 +126,7 @@ bool network_select(enum link_mode mode)
 {
     if (!switched)
         return mode == LINK_OFF;
-    if (mode == LINK_AP && (strlen(settings.password) < 8 || strlen(settings.password) > 64))
+    if (mode == LINK_AP && !ap_available())
         return false;
     if (esp_event_post(HOME_EVENT, 1, &mode, sizeof mode, pdMS_TO_TICKS(500)) != ESP_OK)
         return false;
@@ -188,6 +193,11 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
     if (active == LINK_AP) {
         if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
+            // Recheck on every start, including return from standby.
+            esp_netif_dhcp_status_t status;
+            if (esp_netif_dhcps_get_status(ap, &status) == ESP_OK &&
+                status != ESP_NETIF_DHCP_STARTED)
+                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_start(ap));
             esp_netif_ip_info_t info;
             if (esp_netif_get_ip_info(ap, &info) == ESP_OK)
                 station_ip(info.ip.addr);
@@ -239,10 +249,12 @@ void network_start(void)
         if (settings.dns.ip.u_addr.ip4.addr)
             ESP_ERROR_CHECK(esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &settings.dns));
     }
-    ap = esp_netif_create_default_wifi_ap();
     switched = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(ap && switched ? ESP_OK : ESP_ERR_NO_MEM);
-    if (settings.address.ip.addr) {
+    ESP_ERROR_CHECK(switched ? ESP_OK : ESP_ERR_NO_MEM);
+    if (settings.address.ip.addr && strlen(settings.password) >= 8) {
+        // The device keeps its station address. Only clients obtain leases.
+        ap = esp_netif_create_default_wifi_ap();
+        ESP_ERROR_CHECK(ap ? ESP_OK : ESP_ERR_NO_MEM);
         esp_netif_ip_info_t info = settings.address;
         info.gw = info.ip;
         esp_err_t err = esp_netif_dhcps_stop(ap);

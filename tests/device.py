@@ -42,7 +42,7 @@ for page in pages + ["gnss"]:
     if page == "sys_log":
         assert len(data["events"]) <= 7
     if page == "nav_track":
-        assert 0 <= data["unsaved"] <= data["points"] <= 1440
+        assert 0 <= data["unsaved"] == data["points"] <= 1440
         assert data["mounted"]
         assert data["interval_s"] == 60 and len(data["recent"]) <= 6
     if page == "lora":

@@ -131,7 +131,7 @@ static void press(bool hold)
     if (menu < 0) {
         if (hold) {
             enum link_mode mode = network_mode();
-            count = menu_items(items, mode == LINK_AP, mode == LINK_STA);
+            count = menu_items(items, mode == LINK_AP, mode == LINK_STA, ap_available());
             menu = 0;
         } else
             page = (page + 1) % PAGES;

@@ -6,14 +6,31 @@
 
 static const char header[] = "unix,latitude,longitude,altitude_m\r\n";
 
-unsigned copy_pending(point_t *copy, const point_t *ring, unsigned points, unsigned saved)
+void buffer_record(track_buffer_t *b, point_t p)
 {
-    unsigned n = points - saved;
-    if (n > CAPACITY)
-        n = CAPACITY;
-    for (unsigned i = 0; i < n; i++)
-        copy[i] = ring[(points - n + i) % CAPACITY];
-    return n;
+    if (b->last_sec && p.sec - b->last_sec < INTERVAL)
+        return;
+    b->last_sec = p.sec;
+    b->data[b->next++ % CAPACITY] = p;
+    if (b->count < CAPACITY)
+        b->count++;
+}
+
+unsigned buffer_copy(const track_buffer_t *b, point_t *out)
+{
+    for (unsigned i = 0; i < b->count; i++)
+        out[i] = b->data[(b->next - b->count + i) % CAPACITY];
+    return b->count;
+}
+
+void buffer_saved(track_buffer_t *b, unsigned end)
+{
+    // Only records arriving during the append remain in RAM. Retain the
+    // sampling deadline even if the buffer is empty after an autosave.
+    unsigned arrivals = b->next - end;
+    b->count = arrivals < CAPACITY ? arrivals : CAPACITY;
+    if (!b->count)
+        b->next = 0;
 }
 
 static int csv_row(char *line, point_t p)

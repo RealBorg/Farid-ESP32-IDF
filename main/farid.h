@@ -20,6 +20,7 @@ int display_timeout(void);
 int cpu_mhz(void);
 void network_poll(void);
 bool wifi_enabled(void);
+bool ap_available(void);
 int home_distance(void);
 
 enum link_mode { LINK_OFF, LINK_STA, LINK_AP, LINK_AUTO };
