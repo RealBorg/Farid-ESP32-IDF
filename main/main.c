@@ -99,6 +99,14 @@ void device_sleep(bool shutdown)
     sleep_request(shutdown, NULL);
 }
 
+char *download_clockstate(void)
+{
+    xSemaphoreTake(housekeeping, portMAX_DELAY);
+    char *data = clockstate_read();
+    xSemaphoreGive(housekeeping);
+    return data;
+}
+
 bool upload_config(const char *data)
 {
     xSemaphoreTake(housekeeping, portMAX_DELAY);

@@ -88,10 +88,9 @@ def convert(path):
     v = validate(path)
     net = {k: v[k] for k in ("ssid", "ip", "netmask", "gateway", "dns")}
     net["psk"] = v["password"]
-    if v["home_latitude"]:
-        net.update({k: float(v[k]) for k in HOME})
     return {
         "net": net,
+        "home": {k[5:]: float(v[k]) if v[k] else 0 for k in HOME},
         "gnss": dict(baud=int(v["gps_baud"]), pps=int(v["pps"]),
                      calibration_us=int(v["calibration_us"])),
         "lora": {**{k[5:]: int(v[k]) for k in OPTIONS if k.startswith("lora_")},

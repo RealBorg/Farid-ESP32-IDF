@@ -42,6 +42,7 @@ def exchange(port, command, data, output):
                 raise ValueError({
                     "upload": "invalid config.json or LittleFS write failed",
                     "config": "config.json unavailable",
+                    "clock": "clockstate.json unavailable",
                     "sendmessage": "radio unavailable, busy or invalid message",
                     "sendbeacon": "no current fix/time or radio busy",
                 }.get(command, f"{command} failed"))
@@ -80,7 +81,7 @@ def main():
     cp.add_argument("source")
     cp.add_argument("destination")
     args = parser.parse_args()
-    files = {"nav_track.csv": "track", "config.json": "config"}
+    files = {"nav_track.csv": "track", "config.json": "config", "clockstate.json": "clock"}
     if args.cmd == "sendmessage":
         data = args.text.encode()
         if not 1 <= len(data) <= 249 or b"\0" in data:
@@ -93,12 +94,12 @@ def main():
     elif args.cmd == "cat":
         name = args.name.lstrip(":")
         if name not in files:
-            parser.error("expected nav_track.csv or config.json")
+            parser.error("expected nav_track.csv, config.json or clockstate.json")
         run(args, files[name])
     elif args.cmd == "cp" and args.source.startswith(":"):
         name = args.source[1:]
         if name not in files or args.destination.startswith(":"):
-            parser.error("expected :config.json or :nav_track.csv and a local destination")
+            parser.error("expected :config.json, :clockstate.json or :nav_track.csv and a local destination")
         dest = Path(args.destination)
         if dest.is_dir():
             dest /= name

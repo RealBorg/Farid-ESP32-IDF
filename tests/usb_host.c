@@ -21,6 +21,17 @@
 #define esp_rom_crc32_le crc32
 #define vTaskDelay(ms) ((void)0)
 #define CONFIG_PATH "config.json"
+#define CLOCK_PATH "clockstate.json"
+#include <fcntl.h>
+#include <string.h>
+
+static int writes;
+static ssize_t counted_write(int fd, const void *buf, size_t n)
+{
+    writes++;
+    return write(fd, buf, n);
+}
+#define write counted_write
 typedef struct {
     int rx_buffer_size, tx_buffer_size;
 } usb_serial_jtag_driver_config_t;
@@ -37,7 +48,13 @@ static int usb_serial_jtag_read_bytes(char *p, size_t n, int wait)
     return poll(&fd, 1, wait) > 0 ? read(0, p, n) : 0;
 }
 #include "settings.c"
+#undef write
 #include "usb.c"
+
+char *download_clockstate(void)
+{
+    return clockstate_read();
+}
 
 bool upload_config(const char *data)
 {
@@ -69,8 +86,12 @@ void reboot_request(void (*accepted)(void))
 {
     load_settings();
     assert(settings.baud == 115200 && settings.lora_channel == 18);
-    save_clock((mapping_t){
-        .baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123});
+    assert(settings.home_set && settings.home_latitude == 48.2 && settings.home_longitude == -16.3);
+    assert(writes == 2);
+    mapping_t m = {.baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123};
+    save_clock(m);
+    save_clock(m);
+    assert(writes == 3);
     load_settings();
     receiver_t r = {.baud = 115200};
     restore_clock(&r);

@@ -146,11 +146,15 @@ static void usb_task(void *arg)
         bool ok = false;
         if (!strcmp(cmd, "ls")) {
             char *cfg = config_read();
-            const char *names = cfg ? "config.json\nnav_track.csv\n" : "nav_track.csv\n";
+            char *state = download_clockstate();
+            const char *names = cfg ? "config.json\n" : "";
+            ok = send_data(NULL, names, strlen(names)) &&
+                 (!state || send_data(NULL, "clockstate.json\n", sizeof "clockstate.json\n" - 1)) &&
+                 send_data(NULL, "nav_track.csv\n", sizeof "nav_track.csv\n" - 1);
             free(cfg);
-            ok = send_data(NULL, names, strlen(names));
-        } else if (!strcmp(cmd, "config")) {
-            char *cfg = config_read();
+            free(state);
+        } else if (!strcmp(cmd, "config") || !strcmp(cmd, "clock")) {
+            char *cfg = !strcmp(cmd, "config") ? config_read() : download_clockstate();
             ok = cfg && send_data(NULL, cfg, strlen(cfg));
             free(cfg);
         } else if (!strcmp(cmd, "upload")) {

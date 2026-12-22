@@ -22,16 +22,20 @@ idf.py build
 Run `idf.py set-target esp32s3` once when migrating from the previous layout.
 It resets local build settings. Keep any old sdkconfig backups private because
 they may contain credentials. The new build uses `partitions.csv`. The app
-and system NVS retain their offsets. The former 48 KiB configuration and state area stays unallocated.
-The table change does not wipe old credential bytes from that area.
+and system NVS retain their offsets. The LittleFS partition `tracks` now
+starts at 0x187000 and includes the former 48 KiB of configuration and state
+space. Its total size is 12 MiB plus 48 KiB.
 The FARID menu controls initial uncertainty, unprovisioned PPS capture and HTTP LoRa TX.
 The component manager downloads joltwallet/littlefs 1.20.2 on the first build.
-The 12 MiB LittleFS partition named `tracks` stays at 0x193000.
+
 For the first upgrade use `idf.py flash` to install the new partition table.
-Subsequent updates can use `app-flash`. There is no need to erase flash.
-The first mount formats an erased partition only. If nonblank data prevents
-mounting, back it up before erasing just the tracks partition. RAM tracking
-still works without a mounted filesystem.
+Subsequent updates can use `app-flash`. A full flash erase is unnecessary.
+On mount failure the firmware allows formatting blank flash or recognized
+legacy NVS pages in the first 48 KiB with the rest erased. Old credentials
+and calibration are discarded. Formatting does not guarantee secure erasure.
+If you used LittleFS at 0x193000, export those files before upgrading.
+The shifted layout cannot mount that volume. Back it up before erasing the
+new tracks partition. RAM tracking still works without a mounted filesystem.
 
 **Back up the board first.** Flashing replaces the existing bootloader,
 partition table and application. Copy any MicroPython files, settings and
@@ -53,7 +57,7 @@ The firmware uses `config.json` on LittleFS. It no longer reads the former
 `farid_cfg` or `farid_state` partitions. Save pending track points before the
 upgrade. Have your original CSV or credentials ready. Provision each board
 over USB after flashing. Without a valid config the receiver and USB work
-with defaults, Wi-Fi stays off and clock learning is volatile.
+with defaults and Wi-Fi stays off. Clock persistence is independent.
 
 [configure.py](configure.py) converts the [old CSV format](example.csv)
 offline. It preserves disabled intervals and optional HOME values. The output
@@ -91,7 +95,7 @@ the command. Only one program should use the port at a time.
   switch. Success means queued. Messages take 1–249 UTF-8 bytes.
 - Reboot and deep sleep flush pending points if the **running** autosave
   interval is nonzero. Otherwise save manually first. Press the button to wake.
-- Use all four sections shown in the example. Set `net.ssid` and `net.psk`
+- Include `net`, `gnss`, `lora` and `tracking`. Set `net.ssid` and `net.psk`
   for 2.4 GHz Wi-Fi. An empty SSID leaves Wi-Fi off. An empty `net.ip` uses
   station DHCP. For a static address provide ip, netmask, gateway and
   optionally dns. AP mode requires a static IP and WPA2 passphrase.
@@ -99,15 +103,30 @@ the command. Only one program should use the port at a time.
   1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
   to the NMEA UTC estimate in addition to wire time and learned delay.
   It never shifts PPS observations.
-- The optional firmware-managed `clock` object stores a device-specific warm
-  start estimate. Keep it when editing a downloaded file for the same board.
-  Omit it to start calibration afresh. A pending upload pauses checkpoint
-  writes until reboot.
+- The firmware keeps the warm start estimate in a separate `clockstate.json`.
+  Inspect it with `./faridctl cat clockstate.json` or download it with
+  `./faridctl cp :clockstate.json .`. USB access to this file is read-only.
+  A missing or corrupt checkpoint starts calibration afresh.
+- Both JSON files are assembled in memory first. For each changed file the
+  firmware opens the destination with `O_TRUNC`, writes the complete buffer
+  once and closes it. A failed write or power loss can leave a damaged file.
+  Keep a private local copy of your config. Track saves still append CSV rows.
 
 ## HOME and battery profiles
 
-Optionally add numeric `home_latitude` and `home_longitude` to `net` in signed
-decimal degrees. Omit both to keep normal station reconnect behavior.
+Use signed decimal degrees in the optional top-level `home` section.
+
+```json
+{
+  "home": {
+    "latitude": 0,
+    "longitude": 0
+  }
+}
+```
+
+Omit `home` or set both coordinates to zero to keep normal station reconnect
+behavior. A single zero is valid on the equator or prime meridian.
 With HOME set and Wi-Fi
 credentials present, the station starts normally. A valid GGA fix no older
 than three seconds controls these transitions.
@@ -389,7 +408,7 @@ of PPS, and a Wi-Fi disconnect. Verify the switch to unsynchronized LCL replies 
 - Separate phase/frequency fits track hardware PPS and serial time.
   The configurable 45 ms NMEA bias allowance is a startup prior for unknown
   receiver delay. Every 15 minutes the main task can save a
-  changed estimate in `config.json` while PPS is fresh and frequency sigma
+  changed estimate in `clockstate.json` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
   uncertainty until fresh PPS calibration. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.

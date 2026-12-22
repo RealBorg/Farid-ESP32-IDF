@@ -50,11 +50,18 @@ with tempfile.TemporaryDirectory() as tmp:
     with subprocess.Popen(["./device"], stdin=master, stdout=master) as device:
         try:
             assert cli("ls") == b"nav_track.csv\n"
-            valid = (root / "example.json").read_bytes().ljust(4096)
+            template = (root / "example.json").read_bytes()
+            Path("local/config.json").write_bytes(template.ljust(4096))
+            cli("cp", "local/config.json", ":")
+            assert cli("cat", "config.json") == template.ljust(4096)
+            valid = template.replace(b'"latitude": 0', b'"latitude": 48.2').replace(
+                b'"longitude": 0', b'"longitude": -16.3')
             Path("local/config.json").write_bytes(valid)
             cli("cp", "local/config.json", ":")
+            cli("cp", "local/config.json", ":")
             assert cli("ls") == b"config.json\nnav_track.csv\n"
-            for bad in (b"{}", b"{" * 300, valid.replace(b'"sf": 7', b'"sf": 13'),
+            for bad in (valid.replace(b'48.2', b'91'), valid.replace(b'"longitude"', b'"missing"'),
+                        b"{}", b"{" * 300, valid.replace(b'"sf": 7', b'"sf": 13'),
                         valid.replace(b'"pps": 1', b'"pps": 1,"pps": 0')):
                 Path("bad.json").write_bytes(bad)
                 cli("cp", "bad.json", ":config.json", ok=False)
@@ -65,13 +72,20 @@ with tempfile.TemporaryDirectory() as tmp:
             assert cli("cat", "nav_track.csv") == header
             cli("sendmessage", "hello §")
             cli("sendbeacon")
+            Path("clockstate.json").write_bytes(b'{"baud":')
             cli("reboot")
             assert device.wait(timeout=2) == 0
-            assert json.loads(Path("config.json").read_text())["clock"]["ppb"] == -123
+            assert Path("config.json").read_bytes() == valid
+            assert json.loads(Path("clockstate.json").read_text()) == {
+                "baud": 115200, "delay_us": 1234, "ppb": -123, "checkpoints": 1}
         finally:
             device.kill()
     with subprocess.Popen(["./device"], stdin=master, stdout=master) as device:
         try:
+            assert b"clockstate.json" in cli("ls")
+            assert cli("cat", "clockstate.json") == Path("clockstate.json").read_bytes()
+            cli("cp", ":clockstate.json", "local")
+            assert Path("local/clockstate.json").read_bytes() == Path("clockstate.json").read_bytes()
             cli("poweroff")
             assert device.wait(timeout=2) == 0
         finally:

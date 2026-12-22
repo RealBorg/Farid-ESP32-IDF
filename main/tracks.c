@@ -1,7 +1,7 @@
 #include "farid.h"
 #include "pages.h"
 #include "esp_littlefs.h"
-#include "esp_partition.h"
+#include "first_mount.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -17,23 +17,6 @@ static point_t *copy;
 static SemaphoreHandle_t memory, file;
 static bool mounted;
 
-static bool blank_partition(void)
-{
-    const esp_partition_t *p =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "tracks");
-    uint32_t buf[256];
-    if (!p)
-        return false;
-    for (size_t off = 0; off < p->size; off += sizeof buf) {
-        if (esp_partition_read(p, off, buf, sizeof buf) != ESP_OK)
-            return false;
-        for (size_t j = 0; j < sizeof buf / sizeof *buf; j++)
-            if (buf[j] != UINT32_MAX)
-                return false;
-    }
-    return true;
-}
-
 void tracks_init(void)
 {
     memory = xSemaphoreCreateMutex();
@@ -47,7 +30,8 @@ void tracks_init(void)
     copy = ring + CAPACITY;
     esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks"};
     mounted = esp_vfs_littlefs_register(&cfg) == ESP_OK;
-    if (!mounted && blank_partition()) {
+    if (!mounted && can_initialize(esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                            ESP_PARTITION_SUBTYPE_ANY, "tracks"))) {
         cfg.format_if_mount_failed = true;
         mounted = esp_vfs_littlefs_register(&cfg) == ESP_OK;
     }

@@ -61,7 +61,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert target.stat().st_mode & 0o077 == 0
     data = json.loads(target.read_text())
     assert data["net"]["ssid"] == "test,ssid" and data["net"]["psk"] == "abcdefgh"
-    assert data["net"]["home_longitude"] == -16.3
+    assert data["home"] == {"latitude": 48.2, "longitude": -16.3}
+    assert "home_latitude" not in data["net"]
     assert data["gnss"] == {"baud": 115200, "pps": 1, "calibration_us": -1200}
     assert data["lora"]["channel"] == 18 and data["lora"]["beacon"] == 0
     assert data["tracking"]["autosave"] == 0

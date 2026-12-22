@@ -7,6 +7,10 @@
     "dns": "",
     "psk": ""
   },
+  "home": {
+    "latitude": 0,
+    "longitude": 0
+  },
   "gnss": {
     "baud": 115200,
     "pps": 1,

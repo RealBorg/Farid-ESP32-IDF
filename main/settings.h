@@ -24,3 +24,4 @@ void save_clock(mapping_t m);
 #define CONFIG_LIMIT 4096
 char *config_read(void);
 bool config_write(const char *data);
+char *clockstate_read(void);

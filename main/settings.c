@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "cJSON.h"
 #include "lwip/inet.h"
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,9 @@
 #ifndef CONFIG_PATH
 #define CONFIG_PATH "/tracks/config.json"
 #endif
-#define TEMP_PATH CONFIG_PATH ".tmp"
+#ifndef CLOCK_PATH
+#define CLOCK_PATH "/tracks/clockstate.json"
+#endif
 #define KEY cJSON_GetObjectItemCaseSensitive
 
 #ifdef CONFIG_FARID_PPS
@@ -65,23 +68,14 @@ static bool network(cJSON *net, settings_t *s)
 {
     char ip[16], mask[16], gateway[16], dns[16];
 #define STR(name, buf) string(net, name, buf, sizeof(buf))
-    if (!fields(net, "ssid psk ip netmask gateway dns home_latitude home_longitude") ||
-        !STR("ssid", s->ssid) || !STR("psk", s->password) || !STR("ip", ip) ||
-        !STR("netmask", mask) || !STR("gateway", gateway) || !STR("dns", dns))
+    if (!fields(net, "ssid psk ip netmask gateway dns") || !STR("ssid", s->ssid) ||
+        !STR("psk", s->password) || !STR("ip", ip) || !STR("netmask", mask) ||
+        !STR("gateway", gateway) || !STR("dns", dns))
         return false;
 #undef STR
     size_t n = strlen(s->password);
     if ((n && n < 8) || (n == 64 && strspn(s->password, "0123456789abcdefABCDEF") != 64))
         return false;
-    cJSON *lat = KEY(net, "home_latitude"), *lon = KEY(net, "home_longitude");
-    if (lat || lon) {
-        if (!cJSON_IsNumber(lat) || !cJSON_IsNumber(lon) || fabs(lat->valuedouble) > 90 ||
-            fabs(lon->valuedouble) > 180)
-            return false;
-        s->home_set = true;
-        s->home_latitude = lat->valuedouble;
-        s->home_longitude = lon->valuedouble;
-    }
     if (!*ip)
         return true;
     s->dns.ip.type = ESP_IPADDR_TYPE_V4;
@@ -107,16 +101,32 @@ typedef struct {
     int32_t delay, ppb;
 } checkpoint_t;
 static checkpoint_t saved, boot;
-static bool ready;
 
-static bool decode(cJSON *root, settings_t *s, checkpoint_t *c)
+static bool read_home(cJSON *home, settings_t *s)
 {
-    if (!fields(root, "net gnss lora tracking clock"))
+    if (!home)
+        return true;
+    if (!fields(home, "latitude longitude"))
+        return false;
+    cJSON *lat = KEY(home, "latitude"), *lon = KEY(home, "longitude");
+    if (!cJSON_IsNumber(lat) || !cJSON_IsNumber(lon) || fabs(lat->valuedouble) > 90 ||
+        fabs(lon->valuedouble) > 180)
+        return false;
+    s->home_latitude = lat->valuedouble;
+    s->home_longitude = lon->valuedouble;
+    s->home_set = s->home_latitude != 0 || s->home_longitude != 0;
+    return true;
+}
+
+static bool decode(cJSON *root, settings_t *s)
+{
+    if (!fields(root, "net home gnss lora tracking"))
         return false;
     *s = defaults;
     cJSON *net = KEY(root, "net"), *gnss = KEY(root, "gnss"), *lora = KEY(root, "lora"),
-          *track = KEY(root, "tracking"), *clock = KEY(root, "clock");
-    if (!network(net, s) || !fields(gnss, "baud pps calibration_us") ||
+          *track = KEY(root, "tracking");
+    if (!network(net, s) || !read_home(KEY(root, "home"), s) ||
+        !fields(gnss, "baud pps calibration_us") ||
         !fields(lora, "channel bw sf cr pwr netid addr beacon") || !fields(track, "autosave"))
         return false;
 #define NUM(obj, key, dst, lo, hi)                                                                 \
@@ -140,21 +150,24 @@ static bool decode(cJSON *root, settings_t *s, checkpoint_t *c)
     NUM(lora, "addr", s->lora_addr, 0, 65535);
     NUM(lora, "beacon", s->beacon_interval, 0, UINT32_MAX);
     NUM(track, "autosave", s->tracking_autosave, 0, UINT32_MAX);
-    if (clock) {
-        if (!fields(clock, "baud checkpoints delay_us ppb") || cJSON_GetArraySize(clock) != 4)
-            return false;
-        NUM(clock, "baud", c->baud, 4800, 115200);
-        NUM(clock, "checkpoints", c->checkpoints, 0, UINT32_MAX);
-        NUM(clock, "delay_us", c->delay, -250500, 250500);
-        NUM(clock, "ppb", c->ppb, -500000, 500000);
-    }
+    return true;
+}
+
+static bool decode_clock(cJSON *clock, checkpoint_t *c)
+{
+    if (!fields(clock, "baud checkpoints delay_us ppb") || cJSON_GetArraySize(clock) != 4)
+        return false;
+    NUM(clock, "baud", c->baud, 4800, 115200);
+    NUM(clock, "checkpoints", c->checkpoints, 0, UINT32_MAX);
+    NUM(clock, "delay_us", c->delay, -250500, 250500);
+    NUM(clock, "ppb", c->ppb, -500000, 500000);
 #undef NUM
     return true;
 }
 
-char *config_read(void)
+static char *read_json(const char *path)
 {
-    FILE *f = fopen(CONFIG_PATH, "rb");
+    FILE *f = fopen(path, "rb");
     if (!f)
         return NULL;
     char *data = malloc(CONFIG_LIMIT + 1);
@@ -170,20 +183,27 @@ char *config_read(void)
     return data;
 }
 
-static bool replace_config(const char *data)
+char *config_read(void)
+{
+    return read_json(CONFIG_PATH);
+}
+
+char *clockstate_read(void)
+{
+    return read_json(CLOCK_PATH);
+}
+
+// The complete document is already in RAM. A short write is a failed save.
+static bool write_json(const char *path, const char *data)
 {
     size_t n = strlen(data);
-    if (n > CONFIG_LIMIT)
+    if (!n || n > CONFIG_LIMIT)
         return false;
-    FILE *f = fopen(TEMP_PATH, "wb");
-    if (!f)
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
         return false;
-    bool ok = fwrite(data, 1, n, f) == n && !fflush(f) && !fsync(fileno(f));
-    if (fclose(f) || !ok || rename(TEMP_PATH, CONFIG_PATH)) {
-        unlink(TEMP_PATH);
-        return false;
-    }
-    return true;
+    ssize_t written = write(fd, data, n);
+    return close(fd) == 0 && written == (ssize_t)n;
 }
 
 // Bound nesting before passing external input to the recursive cJSON parser.
@@ -206,17 +226,18 @@ static cJSON *parse(const char *data)
     return cJSON_ParseWithOpts(data, NULL, true);
 }
 
-// Writes run under the housekeeping mutex. A pending upload belongs to the next boot.
 bool config_write(const char *data)
 {
     settings_t s;
-    checkpoint_t c = {0};
     cJSON *root = parse(data);
-    bool ok = decode(root, &s, &c) && replace_config(data);
+    bool valid = decode(root, &s);
     cJSON_Delete(root);
-    if (ok)
-        ready = false;
-    return ok;
+    if (!valid)
+        return false;
+    char *old = config_read();
+    bool same = old && !strcmp(old, data);
+    free(old);
+    return same || write_json(CONFIG_PATH, data);
 }
 
 void load_settings(void)
@@ -224,13 +245,18 @@ void load_settings(void)
     char *data = config_read();
     cJSON *root = parse(data);
     free(data);
-    ready = decode(root, &settings, &saved);
-    boot = ready ? saved : (checkpoint_t){0};
-    cJSON_Delete(root);
-    if (!ready) {
+    if (!decode(root, &settings)) {
         settings = defaults;
         ESP_LOGW("config", "Missing or invalid config.json, using receiver defaults");
     }
+    cJSON_Delete(root);
+
+    data = clockstate_read();
+    root = parse(data);
+    free(data);
+    checkpoint_t c = {0};
+    saved = boot = decode_clock(root, &c) ? c : (checkpoint_t){0};
+    cJSON_Delete(root);
 }
 
 void restore_clock(receiver_t *r)
@@ -244,25 +270,16 @@ void restore_clock(receiver_t *r)
 
 void save_clock(mapping_t m)
 {
-    if (!ready || m.source != PPS || !m.calibrated || m.rate_sigma_ppb > 10000 ||
-        (saved.baud && saved.delay == m.latency && saved.ppb == m.ppb))
+    if (m.source != PPS || !m.calibrated || m.rate_sigma_ppb > 10000 ||
+        (saved.baud == m.baud && saved.delay == m.latency && saved.ppb == m.ppb))
         return;
     checkpoint_t c = {m.baud, saved.checkpoints + 1, m.latency, m.ppb};
-    char *data = config_read();
-    cJSON *root = parse(data);
-    free(data);
-    cJSON_DeleteItemFromObjectCaseSensitive(root, "clock");
-    cJSON *clock = root ? cJSON_AddObjectToObject(root, "clock") : NULL;
-    if (clock && cJSON_AddNumberToObject(clock, "baud", c.baud) &&
-        cJSON_AddNumberToObject(clock, "checkpoints", c.checkpoints) &&
-        cJSON_AddNumberToObject(clock, "delay_us", c.delay) &&
-        cJSON_AddNumberToObject(clock, "ppb", c.ppb)) {
-        char *out = cJSON_Print(root);
-        if (out && replace_config(out))
-            saved = c;
-        else
-            ESP_LOGW("state", "Checkpoint failed");
-        cJSON_free(out);
-    }
-    cJSON_Delete(root);
+    char out[128];
+    int n = snprintf(
+        out, sizeof out, "{\"baud\":%lu,\"checkpoints\":%lu,\"delay_us\":%ld,\"ppb\":%ld}\n",
+        (unsigned long)c.baud, (unsigned long)c.checkpoints, (long)c.delay, (long)c.ppb);
+    if (n > 0 && (size_t)n < sizeof out && write_json(CLOCK_PATH, out))
+        saved = c;
+    else
+        ESP_LOGW("state", "Checkpoint failed");
 }
