@@ -1,0 +1,28 @@
+{
+  "net": {
+    "ssid": "",
+    "ip": "",
+    "netmask": "",
+    "gateway": "",
+    "dns": "",
+    "psk": ""
+  },
+  "gnss": {
+    "baud": 115200,
+    "pps": 1,
+    "calibration_us": 0
+  },
+  "lora": {
+    "channel": 18,
+    "bw": 0,
+    "sf": 7,
+    "cr": 1,
+    "pwr": 22,
+    "netid": 0,
+    "addr": 0,
+    "beacon": 300
+  },
+  "tracking": {
+    "autosave": 3600
+  }
+}

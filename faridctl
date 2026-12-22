@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Control FARID via USB Serial/JTAG. Close idf.py monitor before use."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import time
+import zlib
+
+import serial
+
+
+def frame(body):
+    return body + b" %08x\n" % zlib.crc32(body)
+
+
+def exchange(port, command, data, output):
+    tag = b"@" + secrets.token_hex(4).encode()
+    port.write(frame(tag + b" " + command.encode() + b" " + data.hex().encode()))
+    seq = 0
+    buf = bytearray()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        buf.extend(port.read(port.in_waiting or 1))
+        while b"\n" in buf:
+            raw, _, buf = buf.partition(b"\n")
+            pos = raw.find(tag)
+            if pos < 0:  # unrelated console log
+                continue
+            body, _, crc = raw[pos:].rstrip(b"\r").rpartition(b" ")
+            if crc != b"%08x" % zlib.crc32(body):
+                raise ValueError("damaged USB frame")
+            _, number, status, payload = body.split(b" ")
+            if int(number) != seq:
+                raise ValueError("missing USB frame")
+            if status == b"ok":
+                return
+            if status != b"data":
+                raise ValueError({
+                    "upload": "invalid config.json or LittleFS write failed",
+                    "config": "config.json unavailable",
+                    "sendmessage": "radio unavailable, busy or invalid message",
+                    "sendbeacon": "no current fix/time or radio busy",
+                }.get(command, f"{command} failed"))
+            output.write(bytes.fromhex(payload.decode("ascii")))
+            seq += 1
+            port.write(frame(tag + b" ack %d" % seq))
+            deadline = time.monotonic() + 15
+        if len(buf) > 8192:
+            raise ValueError("oversized USB frame")
+    raise TimeoutError("no response from FARID, check port, firmware and serial monitor")
+
+
+def run(args, command, data=b"", output=None):
+    port = serial.Serial(port=None, baudrate=115200, timeout=.2, write_timeout=5,
+                       exclusive=True)
+    try:
+        port.dtr = port.rts = False
+        port.port = args.port
+        port.open()
+        port.reset_input_buffer()
+        exchange(port, command, data, output or sys.stdout.buffer)
+    finally:
+        port.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--port", default=os.environ.get("FARID_PORT", "/dev/ttyACM0"))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("ls", "reboot", "poweroff", "sendbeacon"):
+        sub.add_parser(name)
+    sub.add_parser("sendmessage").add_argument("text")
+    sub.add_parser("cat").add_argument("name")
+    sub.add_parser("rm").add_argument("name")
+    cp = sub.add_parser("cp")
+    cp.add_argument("source")
+    cp.add_argument("destination")
+    args = parser.parse_args()
+    files = {"nav_track.csv": "track", "config.json": "config"}
+    if args.cmd == "sendmessage":
+        data = args.text.encode()
+        if not 1 <= len(data) <= 249 or b"\0" in data:
+            parser.error("message must contain 1..249 UTF-8 bytes")
+        run(args, args.cmd, data)
+    elif args.cmd == "rm":
+        if args.name.lstrip(":") != "nav_track.csv":
+            parser.error("only nav_track.csv may be removed")
+        run(args, "clear")
+    elif args.cmd == "cat":
+        name = args.name.lstrip(":")
+        if name not in files:
+            parser.error("expected nav_track.csv or config.json")
+        run(args, files[name])
+    elif args.cmd == "cp" and args.source.startswith(":"):
+        name = args.source[1:]
+        if name not in files or args.destination.startswith(":"):
+            parser.error("expected :config.json or :nav_track.csv and a local destination")
+        dest = Path(args.destination)
+        if dest.is_dir():
+            dest /= name
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            path = Path(tmp) / name
+            with path.open("wb") as stream:
+                run(args, files[name], output=stream)
+            path.chmod(0o600)
+            path.replace(dest)
+    elif args.cmd == "cp":
+        src = Path(args.source)
+        if args.destination != ":config.json" and not (
+                args.destination == ":" and src.name == "config.json"):
+            parser.error("only uploads to :config.json are supported")
+        data = src.read_bytes()
+        if not 1 <= len(data) <= 4096 or b"\0" in data:
+            parser.error("expected 1..4096 bytes of JSON")
+        json.loads(data.decode("utf-8"))
+        run(args, "upload", data)
+        print("Saved config.json. Run faridctl reboot to apply.", file=sys.stderr)
+    else:
+        run(args, args.cmd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, serial.SerialException) as exc:
+        sys.exit(f"faridctl: {exc}")

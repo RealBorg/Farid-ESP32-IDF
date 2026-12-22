@@ -1,5 +1,6 @@
-"""Offline provisioning tests with the activated ESP-IDF environment."""
+"""Offline CSV conversion tests."""
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -48,4 +49,21 @@ for key, encoding, default, low, high in [
     prefix = f"{key},data,{encoding},"
     for val in (low-1, low, high, high+1):
         check(template.replace(prefix + str(default), prefix + str(val)), low <= val <= high)
-print("Provisioning tests passed")
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "config.csv"
+    path.write_text(static.replace("password,data,string,", "password,data,string,abcdefgh")
+                    .replace("home_latitude,data,string,", "home_latitude,data,string,48.2")
+                    .replace("home_longitude,data,string,", "home_longitude,data,string,-16.3"))
+    command = [sys.executable, root / "configure.py", path]
+    subprocess.run(command, cwd=tmp, check=True)
+    target = Path(tmp) / "config.json"
+    assert target.stat().st_mode & 0o077 == 0
+    data = json.loads(target.read_text())
+    assert data["net"]["ssid"] == "test,ssid" and data["net"]["psk"] == "abcdefgh"
+    assert data["net"]["home_longitude"] == -16.3
+    assert data["gnss"] == {"baud": 115200, "pps": 1, "calibration_us": -1200}
+    assert data["lora"]["channel"] == 18 and data["lora"]["beacon"] == 0
+    assert data["tracking"]["autosave"] == 0
+    assert subprocess.run(command, cwd=tmp, capture_output=True).returncode
+print("CSV conversion tests passed")

@@ -124,7 +124,7 @@ bool tracks_flush_locked(void)
     return ok;
 }
 
-esp_err_t track_delete(httpd_req_t *req)
+bool tracks_clear(void)
 {
     xSemaphoreTake(file, portMAX_DELAY);
     bool ok = mounted && clear_track(TRACK_PATH);
@@ -134,7 +134,12 @@ esp_err_t track_delete(httpd_req_t *req)
         xSemaphoreGive(memory);
     }
     xSemaphoreGive(file);
-    if (!ok)
+    return ok;
+}
+
+esp_err_t track_delete(httpd_req_t *req)
+{
+    if (!tracks_clear())
         return httpd_resp_send_500(req);
     return httpd_resp_sendstr(req, "Track cleared");
 }
@@ -144,13 +149,19 @@ static bool send_csv(void *req, const char *data, size_t len)
     return httpd_resp_send_chunk(req, data, len) == ESP_OK;
 }
 
-esp_err_t track_csv(httpd_req_t *req)
+bool tracks_export(csv_sink_t sink, void *ctx)
 {
     xSemaphoreTake(file, portMAX_DELAY);
     unsigned n = pending_copy(NULL);
-    httpd_resp_set_type(req, "text/csv");
-    bool ok = export_track(mounted ? TRACK_PATH : NULL, copy, n, send_csv, req);
+    bool ok = export_track(mounted ? TRACK_PATH : NULL, copy, n, sink, ctx);
     xSemaphoreGive(file);
+    return ok;
+}
+
+esp_err_t track_csv(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/csv");
+    bool ok = tracks_export(send_csv, req);
     return ok ? httpd_resp_send_chunk(req, NULL, 0) : ESP_FAIL;
 }
 

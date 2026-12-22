@@ -22,10 +22,11 @@ idf.py build
 Run `idf.py set-target esp32s3` once when migrating from the previous layout.
 It resets local build settings. Keep any old sdkconfig backups private because
 they may contain credentials. The new build uses `partitions.csv`. The app
-and system NVS retain their offsets. Two 24 KiB NVS partitions follow the app.
+and system NVS retain their offsets. The former 48 KiB configuration and state area stays unallocated.
+The table change does not wipe old credential bytes from that area.
 The FARID menu controls initial uncertainty, unprovisioned PPS capture and HTTP LoRa TX.
 The component manager downloads joltwallet/littlefs 1.20.2 on the first build.
-A new 12 MiB LittleFS partition named `tracks` starts at 0x193000.
+The 12 MiB LittleFS partition named `tracks` stays at 0x193000.
 For the first upgrade use `idf.py flash` to install the new partition table.
 Subsequent updates can use `app-flash`. There is no need to erase flash.
 The first mount formats an erased partition only. If nonblank data prevents
@@ -37,56 +38,77 @@ partition table and application. Copy any MicroPython files, settings and
 tracks you need before flashing. Use a spare board for the initial test.
 
 ```sh
-idf.py -p /dev/ttyACM0 flash
 umask 077
-cp example.csv farid-106.csv
-# Edit farid-106.csv before continuing
-./configure.py --check farid-106.csv
-./configure.py /dev/ttyACM0 farid-106.csv
-idf.py -p /dev/ttyACM0 monitor
+# Convert an existing private CSV, or copy example.json to config.json and edit it.
+python configure.py config.csv config.json
+idf.py -p /dev/ttyACM0 flash
+# Wait for startup. Close any serial monitor with Ctrl+].
+./faridctl cp config.json :
+./faridctl reboot
 ```
 
-Substitute your actual serial device. Exit the monitor with Ctrl+].
-The console reports PSRAM size, capture alignment, GNSS status every
-10 seconds and the station IP address.
+## Device configuration and USB
 
-## Device configuration
+The firmware uses `config.json` on LittleFS. It no longer reads the former
+`farid_cfg` or `farid_state` partitions. Save pending track points before the
+upgrade. Have your original CSV or credentials ready. Provision each board
+over USB after flashing. Without a valid config the receiver and USB work
+with defaults, Wi-Fi stays off and clock learning is volatile.
 
-Use a private copy of [example.csv](example.csv) for each board. Keep all
-rows. Use CSV quoting for commas and double embedded quotes. Device CSVs
-in the repo root are ignored except the tracked template and partition table.
-Credentials are plaintext both in the CSV and on flash. Keep the template empty.
+[configure.py](configure.py) converts the [old CSV format](example.csv)
+offline. It preserves disabled intervals and optional HOME values. The output
+defaults to `config.json` and must be a new file. Use `--check` to validate
+only. Remove obsolete hostname rows first. The new [example.json](example.json)
+enables five-minute automatic beacon attempts and hourly autosave. Set
+`lora.beacon` and `tracking.autosave` to zero to disable them. Connect an
+antenna and check radio settings before enabling transmission.
 
-- Set `ssid` and `password` for 2.4 GHz Wi-Fi. An empty SSID runs GNSS only.
-  Missing or unreadable configuration also starts in receiver-only mode.
-- Use the device IP directly. Remove the `hostname` row from older CSV files.
-  An empty `ip` uses DHCP and ignores
-  the remaining IPv4 fields. For static configuration fill in `ip`, `netmask`,
-  `gateway` and optionally `dns`. For example change the IP row to
-  `ip,data,string,192.168.1.106`. Avoid conflicts with the DHCP pool.
-- Set `gps_baud` to the first speed to probe (default 115200). Set `pps` to 1 for GPIO41 capture or 0
-  for NMEA only. Signed `calibration_us` adds to the NMEA UTC estimate in
-  addition to wire time and learned delay. It never shifts PPS observations.
+Use the ESP-IDF Python environment or install pyserial. Close the monitor.
+The default device is /dev/ttyACM0. Set FARID_PORT or pass `-p PORT` before
+the command. Only one program should use the port at a time.
 
-Close the serial monitor before provisioning. The wrapper validates the file,
-generates a temporary NVS image and uses ESP-IDF parttool to replace only
-`farid_cfg` by name. Use `--check` for offline validation. Reset the board
-after writing if needed. Repeat only the provisioning command for settings
-changes. Use `idf.py -p /dev/ttyACM0 app-flash` for subsequent firmware
-updates with the same layout. A full flash erase destroys both settings and state.
+```sh
+./faridctl ls
+./faridctl cat nav_track.csv > track.csv
+./faridctl cp :config.json .
+./faridctl cp config.json :
+./faridctl rm nav_track.csv
+./faridctl sendmessage "text"
+./faridctl sendbeacon
+./faridctl reboot
+./faridctl poweroff
+```
+
+- The USB file list includes a virtual `nav_track.csv` even when empty. Both
+  `cat` and `cp` stream saved and pending points. **rm clears both stores.**
+  Downloads to local paths replace the destination on successful transfer.
+- Only `config.json` accepts uploads (UTF-8, max 4096 bytes). For a differently
+  named local file use `./faridctl cp board.json :config.json`. The board
+  checks settings before replacing the file. Reboot to apply. Keep private
+  copies outside version control. Anyone with USB access can read the PSK.
+  Credentials are plaintext on flash. HTTP has no config file endpoint.
+- USB sends use the configured LoRa profile independently of the HTTP form
+  switch. Success means queued. Messages take 1–249 UTF-8 bytes.
+- Reboot and deep sleep flush pending points if the **running** autosave
+  interval is nonzero. Otherwise save manually first. Press the button to wake.
+- Use all four sections shown in the example. Set `net.ssid` and `net.psk`
+  for 2.4 GHz Wi-Fi. An empty SSID leaves Wi-Fi off. An empty `net.ip` uses
+  station DHCP. For a static address provide ip, netmask, gateway and
+  optionally dns. AP mode requires a static IP and WPA2 passphrase.
+- Set `gnss.baud` to the first speed to probe (default 115200), `gnss.pps` to
+  1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
+  to the NMEA UTC estimate in addition to wire time and learned delay.
+  It never shifts PPS observations.
+- The optional firmware-managed `clock` object stores a device-specific warm
+  start estimate. Keep it when editing a downloaded file for the same board.
+  Omit it to start calibration afresh. A pending upload pauses checkpoint
+  writes until reboot.
 
 ## HOME and battery profiles
 
-Append these two rows to an older device CSV and replace the example values
-with your own signed decimal degrees. Keep your coordinates private.
-
-```csv
-home_latitude,data,string,48.2082
-home_longitude,data,string,16.3738
-```
-
-Leave both values empty or omit both rows to keep normal station reconnect
-behavior. Old NVS configurations work unchanged. With HOME set and Wi-Fi
+Optionally add numeric `home_latitude` and `home_longitude` to `net` in signed
+decimal degrees. Omit both to keep normal station reconnect behavior.
+With HOME set and Wi-Fi
 credentials present, the station starts normally. A valid GGA fix no older
 than three seconds controls these transitions.
 
@@ -159,7 +181,7 @@ after 20 seconds. The first press after OLED timeout only wakes the screen.
 | POWER OFF | Shut down GNSS, OLED and radio power, then enter deep sleep. |
 | BACK | Close the menu. |
 
-AP and STA share the configured `ssid`, `password`, static `ip` and `netmask`.
+AP and STA share the configured `ssid`, `psk`, static `ip` and `netmask`.
 AP mode requires a static IP and WPA2 credentials. Leaving `ip` empty keeps
 the station on DHCP and disables AP mode. A manual Wi-Fi choice overrides
 HOME until reboot.
@@ -269,21 +291,20 @@ python tests/device.py 192.168.1.107
 
 ## LoRa and autosave options
 
-These optional rows in `example.csv` are written to `farid_cfg` by `configure.py`.
-Old CSVs and NVS partitions use the listed defaults. The provisioner maps
-`tracking_autosave` to `track_autosave` to fit the NVS key limit.
+The table lists defaults for omitted JSON fields. The example explicitly
+sets the two intervals as described above.
 
 | Key | Values | Default |
 | --- | --- | --- |
-| beacon_interval | Seconds between automatic attempts, 0 disables | 0 |
-| lora_channel | 0–80, frequency in MHz equals 850 plus channel | 18 |
-| lora_bw | 0, 1, 2 for 125, 250, 500 kHz | 0 |
-| lora_sf | 7–12 | 7 |
-| lora_cr | 1–4 for 4/5 through 4/8 | 1 |
-| lora_pwr | Nominal connector power, 10–22 dBm | 22 |
-| lora_netid | 0–255 | 0 |
-| lora_addr | 0–65535 | 0 |
-| tracking_autosave | Seconds between saves, 0 disables | 0 |
+| lora.beacon | Seconds between automatic attempts, 0 disables | 0 |
+| lora.channel | 0–80, frequency in MHz equals 850 plus channel | 18 |
+| lora.bw | 0, 1, 2 for 125, 250, 500 kHz | 0 |
+| lora.sf | 7–12 | 7 |
+| lora.cr | 1–4 for 4/5 through 4/8 | 1 |
+| lora.pwr | Nominal connector power, 10–22 dBm | 22 |
+| lora.netid | 0–255 | 0 |
+| lora.addr | 0–65535 | 0 |
+| tracking.autosave | Seconds between saves, 0 disables | 0 |
 
 Connect an antenna before sending. Verify local frequency, power and airtime
 limits for the selected profile. The FEM power model is an estimate.
@@ -296,7 +317,7 @@ Attempts without a recent fix and dated clock, or during transmission, are skipp
 `/lora` shows recent messages. `/lora_stat` shows the radio profile and counters.
 The optional `CONFIG_FARID_LORA_TX` gate applies only to the HTTP form
 `/lora_send`. Enabling it lets anyone on the LAN submit plaintext messages.
-The form starts with the CSV values and retains its previous per-send overrides.
+The form starts with the JSON values and retains its previous per-send overrides.
 
 ## Check the time service
 
@@ -368,7 +389,7 @@ of PPS, and a Wi-Fi disconnect. Verify the switch to unsynchronized LCL replies 
 - Separate phase/frequency fits track hardware PPS and serial time.
   The configurable 45 ms NMEA bias allowance is a startup prior for unknown
   receiver delay. Every 15 minutes the main task can save a
-  changed estimate to `farid_state` while PPS is fresh and frequency sigma
+  changed estimate in `config.json` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
   uncertainty until fresh PPS calibration. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
@@ -453,6 +474,8 @@ calendar conversion, capture rollover, PPS lock and fallback, frequency
 tracking, delayed callbacks, NTP packet fields and Xleave invalidation.
 The hardware drivers still require a board test.
 
-Run `python tests/configure_test.py` in the activated ESP-IDF environment for offline CSV and NVS image tests.
+Run `python tests/configure_test.py` for offline CSV conversion tests.
+Run `python tests/usb_test.py` in an activated ESP-IDF environment on Linux
+with a C compiler and zlib headers to test the client and C handler on a pseudo-terminal.
 
 With ESP-IDF activated, `sh tests/run.sh` also tests NMEA blocks, clock spacing, navigation views, uptime and message display.

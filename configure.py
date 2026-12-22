@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Validate a FARID CSV and provision only the farid_cfg partition."""
+"""Convert a legacy FARID device CSV to config.json."""
 import argparse
 import csv
 import ipaddress
 import os
 from pathlib import Path
 import re
-import subprocess
+import json
 import sys
-import tempfile
 
 SCHEMA = dict.fromkeys("ssid password ip netmask gateway dns".split(), "string")
 HOME = {"home_latitude": 90, "home_longitude": 180}
@@ -85,44 +84,38 @@ def validate(path):
     return values
 
 
-def prepare(path, target):
-    values = validate(path)
-    with target.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(["key", "type", "encoding", "value"])
-        writer.writerow(["farid", "namespace", "", ""])
-        for key, encoding in SCHEMA.items():
-            # NVS allows 15 bytes per key.
-            name = "track_autosave" if key == "tracking_autosave" else key
-            writer.writerow([name, "data", encoding, values[key]])
+def convert(path):
+    v = validate(path)
+    net = {k: v[k] for k in ("ssid", "ip", "netmask", "gateway", "dns")}
+    net["psk"] = v["password"]
+    if v["home_latitude"]:
+        net.update({k: float(v[k]) for k in HOME})
+    return {
+        "net": net,
+        "gnss": dict(baud=int(v["gps_baud"]), pps=int(v["pps"]),
+                     calibration_us=int(v["calibration_us"])),
+        "lora": {**{k[5:]: int(v[k]) for k in OPTIONS if k.startswith("lora_")},
+                 "beacon": int(v["beacon_interval"])},
+        "tracking": {"autosave": int(v["tracking_autosave"])},
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", nargs="?", help="serial device, e.g. /dev/ttyACM0")
     parser.add_argument("csv", type=Path)
-    parser.add_argument("--check", action="store_true", help="generate and discard image offline")
+    parser.add_argument("output", nargs="?", type=Path, default=Path("config.json"))
+    parser.add_argument("--check", action="store_true", help="validate only")
     args = parser.parse_args()
-    if not args.check and not args.port:
-        parser.error("supply a serial port or --check")
-    if "IDF_PATH" not in os.environ:
-        parser.error("activate ESP-IDF with export.sh first")
-    tool = Path(os.environ["IDF_PATH"]) / "components/partition_table/parttool.py"
-    with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "settings.csv"
-        image = Path(tmp) / "config.bin"
-        prepare(args.csv, source)
-        subprocess.run([sys.executable, "-m", "esp_idf_nvs_partition_gen", "generate",
-                        str(source), str(image), "0x6000"], check=True)
-        if image.stat().st_size != 0x6000:
-            raise ValueError("unexpected NVS image size")
-        if not args.check:
-            subprocess.run([sys.executable, str(tool), "--port", args.port, "write_partition",
-                            "--partition-name=farid_cfg", "--input", str(image)], check=True)
+    data = convert(args.csv)
+    if not args.check:
+        with open(args.output, "x", encoding="utf-8",
+                              opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            json.dump(data, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, csv.Error, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, csv.Error, OSError) as exc:
         sys.exit(f"configure: {exc}")

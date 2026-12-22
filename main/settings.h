@@ -20,3 +20,7 @@ extern settings_t settings; // Immutable after startup.
 void load_settings(void);
 void restore_clock(receiver_t *r);
 void save_clock(mapping_t m);
+
+#define CONFIG_LIMIT 4096
+char *config_read(void);
+bool config_write(const char *data);

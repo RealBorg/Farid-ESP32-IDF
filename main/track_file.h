@@ -23,3 +23,5 @@ void buffer_saved(track_buffer_t *b, unsigned end);
 bool append_track(const char *path, const point_t *copy, unsigned n);
 bool export_track(const char *path, const point_t *copy, unsigned n, csv_sink_t send, void *ctx);
 bool clear_track(const char *path);
+bool tracks_clear(void);
+bool tracks_export(csv_sink_t sink, void *ctx);

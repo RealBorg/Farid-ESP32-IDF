@@ -10,3 +10,6 @@
 !/example.csv
 *.bin
 __pycache__/
+
+/*.json
+!/example.json

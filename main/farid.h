@@ -31,3 +31,8 @@ bool send_beacon(void);
 void receiver_pause(bool pause);
 void radio_pause(bool pause);
 void device_sleep(bool shutdown);
+bool send_text(const char *text);
+void usb_start(void);
+void sleep_request(bool shutdown, void (*accepted)(void));
+void reboot_request(void (*accepted)(void));
+bool upload_config(const char *data);

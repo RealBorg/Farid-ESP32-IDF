@@ -1,0 +1,85 @@
+// Host adapters for running the production USB parser and settings code on a PTY.
+#include <arpa/inet.h>
+#include <assert.h>
+#include <poll.h>
+#include <time.h>
+#include <unistd.h>
+#include <zlib.h>
+#include "farid.h"
+#include "track_file.h"
+
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_ERROR_CHECK(x) assert((x) == 0)
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM 1
+#define portMAX_DELAY -1
+#define pdPASS 1
+#define xTaskCreate(fn, name, size, arg, priority, handle) (fn(arg), 1)
+#define usb_serial_jtag_driver_install(cfg) ((void)(cfg), 0)
+#define usb_serial_jtag_vfs_use_driver() ((void)0)
+#define esp_rom_crc32_le crc32
+#define vTaskDelay(ms) ((void)0)
+#define CONFIG_PATH "config.json"
+typedef struct {
+    int rx_buffer_size, tx_buffer_size;
+} usb_serial_jtag_driver_config_t;
+
+static int64_t esp_timer_get_time(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+static int usb_serial_jtag_read_bytes(char *p, size_t n, int wait)
+{
+    struct pollfd fd = {.fd = 0, .events = POLLIN};
+    return poll(&fd, 1, wait) > 0 ? read(0, p, n) : 0;
+}
+#include "settings.c"
+#include "usb.c"
+
+bool upload_config(const char *data)
+{
+    return config_write(data);
+}
+bool send_text(const char *data)
+{
+    return !strcmp(data, "hello §");
+}
+bool send_beacon(void)
+{
+    return true;
+}
+bool tracks_clear(void)
+{
+    return clear_track("nav_track.csv");
+}
+bool tracks_export(csv_sink_t sink, void *ctx)
+{
+    return export_track("nav_track.csv", NULL, 0, sink, ctx);
+}
+void sleep_request(bool shutdown, void (*accepted)(void))
+{
+    assert(shutdown);
+    accepted();
+    _exit(0);
+}
+void reboot_request(void (*accepted)(void))
+{
+    load_settings();
+    assert(settings.baud == 115200 && settings.lora_channel == 18);
+    save_clock((mapping_t){
+        .baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123});
+    load_settings();
+    receiver_t r = {.baud = 115200};
+    restore_clock(&r);
+    assert(r.delay == 1234 && r.initial_ppm == -0.123);
+    accepted();
+    _exit(0);
+}
+int main(void)
+{
+    load_settings();
+    usb_start();
+}

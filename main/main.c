@@ -10,6 +10,7 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 
 static SemaphoreHandle_t housekeeping;
 
@@ -34,7 +35,7 @@ static void sleep_boot(void)
     }
 }
 
-void device_sleep(bool shutdown)
+void sleep_request(bool shutdown, void (*accepted)(void))
 {
     released();
     xSemaphoreTake(housekeeping, portMAX_DELAY);
@@ -61,6 +62,8 @@ void device_sleep(bool shutdown)
     rtc_gpio_pulldown_dis(GPIO_NUM_0);
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(1ULL << GPIO_NUM_0, ESP_EXT1_WAKEUP_ANY_LOW));
     if (shutdown) {
+        if (accepted)
+            accepted();
         gpio_set_level(36, 1); // OLED Vext off
         gpio_set_level(34, 1); // GNSS supply off
         gpio_set_level(42, 0);
@@ -91,17 +94,42 @@ void device_sleep(bool shutdown)
     released();
 }
 
+void device_sleep(bool shutdown)
+{
+    sleep_request(shutdown, NULL);
+}
+
+bool upload_config(const char *data)
+{
+    xSemaphoreTake(housekeeping, portMAX_DELAY);
+    bool ok = config_write(data);
+    xSemaphoreGive(housekeeping);
+    return ok;
+}
+
+void reboot_request(void (*accepted)(void))
+{
+    xSemaphoreTake(housekeeping, portMAX_DELAY);
+    tracks_quiesce();
+    if (!settings.tracking_autosave || tracks_flush_locked()) {
+        accepted();
+        esp_restart();
+    }
+    tracks_resume();
+    xSemaphoreGive(housekeeping);
+}
+
 void app_main(void)
 {
     sleep_boot();
     ESP_LOGI("farid", "Heltec V4.3; PSRAM %u bytes", (unsigned)esp_psram_get_size());
     measure_precision(esp_timer_get_time);
     ESP_LOGI("ntp", "Measured clock precision 2^%d seconds", ntp_precision);
+    tracks_init();
     load_settings();
     battery_sample();
     housekeeping = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(housekeeping ? ESP_OK : ESP_ERR_NO_MEM);
-    tracks_init();
     stream_init();
     receiver_start();
     radio_start();
@@ -109,8 +137,9 @@ void app_main(void)
     if (network)
         network_start();
     else
-        ESP_LOGW("farid", "Receiver only: provision Wi-Fi with configure.py");
+        ESP_LOGW("farid", "Receiver only: upload config.json with faridctl");
     display_start();
+    usb_start();
     int64_t beacon = esp_timer_get_time() + settings.beacon_interval * SECOND;
     int64_t autosave = esp_timer_get_time() + settings.tracking_autosave * SECOND;
     int64_t sample = esp_timer_get_time() + 10 * SECOND, save = esp_timer_get_time() + 900 * SECOND;

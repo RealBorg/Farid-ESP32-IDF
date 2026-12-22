@@ -258,6 +258,11 @@ bool radio_send(const char *text, unsigned addr, unsigned net, int dbm)
     return enqueue(text, addr, net, dbm);
 }
 
+bool send_text(const char *text)
+{
+    return enqueue(text, settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+}
+
 bool send_beacon(void)
 {
     position_t p;
