@@ -30,9 +30,15 @@ static int rssi, snr;
 
 // The SX1262 drives a single DIO1 line for both completion events. Read
 // IRQ status to classify the latched edge, never timestamp the SPI poll.
-static ntp_peer_t peers[8];
+static ntp_peer_t peers[RADIO_PEERS];
 static int64_t previous_tx, previous_edge, next_slot;
-static uint32_t previous_revision, previous_ip;
+static uint32_t previous_revision, previous_ip, previous_upstream;
+static source_t previous_source;
+static bool same_reference(mapping_t m)
+{
+    return m.revision == previous_revision && m.source == previous_source &&
+           m.upstream == previous_upstream;
+}
 static bool timing_tx;
 static atomic_uint tx_edges, rx_edges, ntp_samples, ntp_sent, missed_edges;
 static int64_t last_edge, last_utc;
@@ -63,17 +69,30 @@ static void receive_time(const uint8_t *frame, int64_t edge)
     ntp_peer_t candidate = slot->ip == ip ? *slot : (ntp_peer_t){0};
     bool accepted =
         radio_sample(&candidate, local_address(), settings.lora_netid, frame, RADIO_FRAME, edge);
-    if (candidate.previous_rx == edge)
+    if (candidate.previous_rx == edge) {
+        if (slot->ip && slot->ip != ip)
+            remote_time(RADIO_SLOT + (slot - peers), (mapping_t){0});
         *slot = candidate;
+    }
     if (accepted) {
         record_edge(candidate.local, candidate.utc);
         ntp_samples++;
-        remote_time(candidate.map);
+        remote_time(RADIO_SLOT + (slot - peers), candidate.map);
     }
 }
 
 static bool scheduled(packet_t *p)
 {
+    // Save local PPS interpolation before the four-entry anchor ring turns
+    // over. The next frame carrying TxDone may arrive much later.
+    if (settings.ntp_listen && BOARD_GNSS && settings.pps) {
+        for (unsigned i = 0; i < RADIO_PEERS; i++) {
+            ntp_peer_t *p = &peers[i];
+            if (p->previous_rx && !p->previous_pps_ns &&
+                esp_timer_get_time() - p->previous_rx / 1000 < 3 * SECOND)
+                p->previous_pps_ns = pps_event_ns(p->previous_rx);
+        }
+    }
     unsigned seconds = settings.ntp_broadcast;
     if (!seconds)
         return false;
@@ -86,7 +105,7 @@ static bool scheduled(packet_t *p)
             previous_edge = 0;
         }
     }
-    mapping_t m = snapshot();
+    mapping_t m = broadcast_snapshot();
     uint32_t ip = local_address();
     if (!ip || m.source == RADIO_TIME || !strcmp(ntp_reference(&m, now), "LCL")) {
         previous_tx = previous_edge = next_slot = 0;
@@ -105,9 +124,11 @@ static bool scheduled(packet_t *p)
     if (slot == next_slot || utc - slot > 100000)
         return false;
     next_slot = slot;
-    if (previous_revision != m.revision || previous_ip != ip)
+    if (!same_reference(m) || previous_ip != ip)
         previous_tx = previous_edge = 0;
     previous_revision = m.revision;
+    previous_upstream = m.upstream;
+    previous_source = m.source;
     previous_ip = ip;
     p->size = RADIO_FRAME;
     p->dbm = settings.lora_pwr;
@@ -117,12 +138,12 @@ static bool scheduled(packet_t *p)
 
 static void complete_time(int64_t edge)
 {
-    mapping_t m = snapshot();
+    mapping_t m = broadcast_snapshot();
     previous_edge = previous_tx = 0;
-    if (!edge || m.revision != previous_revision)
+    if (!edge || !same_reference(m))
         return;
     int64_t us = edge / 1000;
-    previous_tx = utc_at(m, us) * 1000 + edge % 1000;
+    previous_tx = utc_ns_at(&m, us) + edge % 1000;
     if (m.source == PPS)
         previous_edge = edge;
     record_edge(edge, previous_tx);

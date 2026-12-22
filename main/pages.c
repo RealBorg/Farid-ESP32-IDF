@@ -92,18 +92,20 @@ cJSON *page_data(int page, daily_t cache[2])
         }
         cJSON_AddBoolToObject(o, "ntp_available", atomic_load(&station) != 0);
         if (page == DETAIL) {
-            NUM("baud", m.baud);
+            mapping_t local = gnss_snapshot();
+            NUM("baud", local.baud);
             cJSON_AddBoolToObject(o, "nmea", activity.nmea && now - activity.nmea <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "sat", activity.signal && now - activity.signal <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "fix", activity.fix && now - activity.fix <= 2 * SECOND);
-            cJSON_AddBoolToObject(o, "pps", m.source == PPS && fresh(m, now));
+            cJSON_AddBoolToObject(o, "pps", local.source == PPS && fresh(local, now));
             cJSON_AddBoolToObject(o, "ntp", atomic_load(&station) != 0);
             NUM("precision", ntp_precision);
             NUM("dispersion_us", dispersion_us(&m, now));
             NUM("frequency_ppb", m.ppb);
-            if (m.wire) {
-                NUM("wire_us", m.wire);
-                NUM("latency_us", m.wire + m.latency - m.nmea_bias + settings.calibration);
+            if (local.wire) {
+                NUM("wire_us", local.wire);
+                NUM("latency_us",
+                    local.wire + local.latency - local.nmea_bias + settings.calibration);
             }
         }
         break;

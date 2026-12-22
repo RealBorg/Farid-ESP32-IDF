@@ -65,7 +65,10 @@ for page in pages + ["gnss"]:
         assert signals == sorted(signals, reverse=True)
         assert all(isinstance(s["used"], bool) for s in data["satellites"])
     if page == "time_stat":
-        assert data["reference_id"] in ("PPS", "NMEA", "LCL")
+        assert set(data["clocks"]) == {"gnss","lora","ntp"}
+        assert data["selected_clock"] in ("none","gnss","lora","ntp")
+        assert isinstance(data["lora_peers"],dict)
+        assert data["reference_id"] in ("PPS", "NMEA", "LCL", "LoRa", "NTP")
         assert data["pps_age_us"] >= -1 and data["hold_error_us"] >= 0
         assert data["rate_walk_ppm2_s"] >= 0
         if "nmea_error_us" in data:

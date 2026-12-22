@@ -13,6 +13,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -24,28 +25,54 @@ static mapping_t published;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
 static activity_t activity;
-// Only the winning live radio peer steers the clock. Other broadcasters
-// keep independent estimates so they can take over after expiry.
-static mapping_t radio_map, ip_map;
+// Each estimator owns its filter. Publish value copies only. Never do
+// selection arithmetic, JSON formatting or I/O inside the PPS spinlock.
+static clock_bank_t bank;
+static SemaphoreHandle_t bank_lock;
 static uint32_t generation, last_revision, last_peer;
 static source_t last_source;
 
-void remote_time(mapping_t m)
+void remote_time(unsigned slot, mapping_t m)
 {
-    portENTER_CRITICAL(&guard);
-    if (m.source == IP_TIME)
-        ip_map = m;
-    else if (!radio_map.source || radio_map.upstream == m.upstream ||
-             !fresh(radio_map, esp_timer_get_time()))
-        radio_map = m;
-    portEXIT_CRITICAL(&guard);
+    if (slot < IP_SLOT || slot >= CLOCK_COUNT)
+        return;
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    bank.clocks[slot] = m;
+    xSemaphoreGive(bank_lock);
 }
 
-mapping_t receiver_status(activity_t *out)
+mapping_t gnss_snapshot(void)
 {
     portENTER_CRITICAL(&guard);
+    mapping_t m = published;
+    portEXIT_CRITICAL(&guard);
+    return m;
+}
+
+// Never feed the selected LoRa peer back into a broadcast. A V4 can
+// continue transmitting its own GNSS observations even if a peer wins.
+mapping_t broadcast_snapshot(void)
+{
+    mapping_t m = gnss_snapshot();
+    if (!strcmp(ntp_reference(&m, esp_timer_get_time()), "LCL")) {
+        xSemaphoreTake(bank_lock, portMAX_DELAY);
+        m = bank.clocks[IP_SLOT];
+        xSemaphoreGive(bank_lock);
+    }
+    return m;
+}
+
+mapping_t clock_snapshot(clock_bank_t *copy, activity_t *out)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    portENTER_CRITICAL(&guard);
+    bank.clocks[GNSS_SLOT] = published;
+    if (out)
+        *out = activity;
     int64_t now = esp_timer_get_time();
-    mapping_t m = select_time(&published, &radio_map, &ip_map, now);
+    portEXIT_CRITICAL(&guard);
+    select_clocks(&bank, now);
+    mapping_t m = bank.clocks[bank.selected];
     if (m.source != last_source || m.upstream != last_peer || m.revision != last_revision) {
         last_source = m.source;
         last_peer = m.upstream;
@@ -53,14 +80,20 @@ mapping_t receiver_status(activity_t *out)
         generation++;
     }
     m.revision = generation;
-    if (out)
-        *out = activity;
-    portEXIT_CRITICAL(&guard);
+    if (copy)
+        *copy = bank;
+    xSemaphoreGive(bank_lock);
     return m;
 }
+
+mapping_t receiver_status(activity_t *out)
+{
+    return clock_snapshot(NULL, out);
+}
+
 mapping_t snapshot(void)
 {
-    return receiver_status(NULL);
+    return clock_snapshot(NULL, NULL);
 }
 
 static QueueHandle_t captures, radio_edges;
@@ -166,8 +199,11 @@ void receiver_pause(bool pause)
             ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
         ESP_ERROR_CHECK(mcpwm_capture_channel_disable(dio));
         aligned = false;
+        xSemaphoreTake(bank_lock, portMAX_DELAY);
+        memset(&bank, 0, sizeof bank);
+        generation++;
+        xSemaphoreGive(bank_lock);
         portENTER_CRITICAL(&guard);
-        radio_map = ip_map = (mapping_t){0};
         edges = 0;
         portEXIT_CRITICAL(&guard);
     } else {
@@ -391,6 +427,8 @@ static void uart_task(void *arg)
 }
 void receiver_start(void)
 {
+    bank_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(bank_lock ? ESP_OK : ESP_ERR_NO_MEM);
     start_capture();
     if (!BOARD_GNSS)
         return;

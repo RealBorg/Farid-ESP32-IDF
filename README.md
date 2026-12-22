@@ -415,16 +415,24 @@ defines the timestamp pairing. The transmit field estimates this packet's
 end. The next origin field carries the previous TxDone time. The receiver
 pairs that with the previous RxDone edge for that source. Initial acquisition
 takes two matching frames. Missing, duplicate or unpaired frames do not
-discipline the clock. Eight peers can be tracked. The first live radio peer
-remains selected until expiry, two advertised poll periods after reception.
+discipline the clock. Each of up to eight broadcasters has an independent
+Kalman filter and expires two advertised poll periods after reception.
+Set both `lora.ntp_listen` to 1 and `lora.ntp_broadcast` to 16 on .104–.107
+to observe the other three boards. Each board broadcasts its own live GNSS
+clock even if UDP selects a peer. If GNSS expires, only a live IP clock can
+take its place on transmit.
 
 The UDP client runs independently in STA mode every 64 seconds. It resolves
 one IPv4 upstream, sends mode 3 to port 123 and accepts a matching 48-byte
 mode 4 reply. It estimates UTC from the two server timestamps and the local
-monotonic round trip. It expires after 192 seconds. Both clients estimate
-oscillator rate from successive observations. Selection order is live GNSS,
-LoRa, IP, then unsynchronized holdover. Downstream UDP replies use the
-upstream IPv4 reference ID and increment stratum. Clients are unauthenticated.
+monotonic round trip. It expires after 192 seconds. GNSS, each LoRa peer
+and the IP client independently estimate phase, rate and covariance against
+the same free-running oscillator. The server ranks live estimates by root
+dispersion plus half the root delay, retaining its current source until a
+challenger improves that estimate by roughly 10% or the source expires.
+With no live source it reports unsynchronized holdover. Remote sources
+increment stratum and use the upstream IPv4 reference ID. NTP precision
+continues to describe local clock-read resolution. Clients are unauthenticated.
 Use only trusted sources. A network ID and CRC cannot authenticate time.
 
 Check `/time_stat.json` for source, upstream, stratum and synchronization,
@@ -439,8 +447,8 @@ corresponding transmitted timestamp in separate integer fields.
 This is experimental one-way LoRa time transfer. Radio processing delay
 and propagation are uncalibrated. The receiver currently assumes zero path
 correction and adds a provisional 1 ms dispersion allowance plus clock aging.
-Raw event timestamps retain nanoseconds. The shared clock and UDP service
-still operate in microseconds. Neither sub-microsecond accuracy nor the
+Event timestamps and virtual clock comparisons retain fractional
+microseconds. The UDP service still operates in microseconds. Neither sub-microsecond accuracy nor the
 dispersion model has been verified on hardware.
 
 ## Check the time service
@@ -579,6 +587,31 @@ changes, correlated delays and bad UTC labels can exceed them.
   No serial correction is made without a recent satellite signal or fix.
 
 ### Reading /time_stat.json
+
+```sh
+curl -fsS http://192.168.1.106/time_stat.json | jq '{selected_clock, comparisons_ns, clocks, lora_peers}'
+```
+
+All mappings are projected to the same `comparison_tick_us` before HTTP
+transmission. `clocks.lora` represents the preferred radio peer.
+`lora_peers` contains individual records keyed by IPv4. Unobserved clocks
+and comparisons involving expired clocks are null. Positive A minus B means
+A reads later. The following fields are available for each clock.
+
+- `utc_s` and fractional `utc_ns` give the projected time. `offset_us` is UTC
+  minus time since boot. `minus_selected_ns` and `minus_gnss_ns` are signed.
+- `phase_correction_ns` and `frequency_adjustment_ppb` describe the latest
+  update. `frequency_ppb` is the resulting rate correction. `phase_sigma_ns`
+  and `frequency_sigma_ppb` describe modeled uncertainty. Use
+  `root_distance_us` to include upstream and path allowances.
+- `rx_minus_tx_ns` compares the local PPS-interpolated RxDone with the
+  sender's TxDone for the last paired observation, when available. It
+  includes radio delay and clock disagreement. Count each observation
+  once using `comparison_tick_us - age_us` per peer. Shared oscillator and
+  reference errors can cancel in differences, so agreement alone cannot
+  establish absolute UTC accuracy.
+
+The existing top-level fields describe the server's selected mapping.
 
 - `pps_age_us` is -1 until lock. `rate_walk_ppm2_s` is the PPS estimate of q.
 - `hold_error_us` and `nmea_error_us` are competing phase error estimates

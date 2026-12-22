@@ -171,12 +171,16 @@ static void predict(clock_fit_t *f, int64_t tick, double q)
 
 // Keep Unix time out of floating point. A constant serial path delay is
 // indistinguishable from phase and deliberately excluded from rate noise.
-static void observe(clock_fit_t *f, int64_t tick, int64_t offset, double noise, double q,
-                    double seed, double seed_var)
+void clock_observe(clock_fit_t *f, int64_t tick, int64_t offset, double fraction_us, double noise,
+                   double q, double seed, double seed_var)
 {
     if (!f->tick) {
-        *f = (clock_fit_t){
-            .tick = tick, .origin = offset, .rate = seed, .xx = noise, .yy = seed_var};
+        *f = (clock_fit_t){.tick = tick,
+                           .origin = offset,
+                           .phase = fraction_us,
+                           .rate = seed,
+                           .xx = noise,
+                           .yy = seed_var};
         return;
     }
     double t = (tick - f->tick) / 1e6;
@@ -184,9 +188,9 @@ static void observe(clock_fit_t *f, int64_t tick, int64_t offset, double noise, 
     double xx = phase_var(f->xx, f->xy, f->yy, q, t);
     double xy = f->xy + t * (f->yy + q * t / 2);
     double prev_yy = f->yy;
-    double innovation = (offset - f->origin) - (f->phase + f->rate * t);
+    double innovation = (offset - f->origin) + fraction_us - (f->phase + f->rate * t);
     double sum = xx + noise;
-    f->phase = -noise * innovation / sum;
+    f->phase = fraction_us - noise * innovation / sum;
     f->origin = offset;
     f->tick = tick;
     f->rate = fmax(-RATE_LIMIT, fmin(RATE_LIMIT, f->rate + xy * innovation / sum));
@@ -199,6 +203,26 @@ static void observe(clock_fit_t *f, int64_t tick, int64_t offset, double noise, 
                         2 * k * (1 - k * t) * prev_xy + q * t * (1 - k * t + square(k * t) / 3));
 }
 
+static void observe(clock_fit_t *f, int64_t tick, int64_t offset, double noise, double q,
+                    double seed, double seed_var)
+{
+    clock_observe(f, tick, offset, 0, noise, q, seed, seed_var);
+}
+
+// Keep the large integer epoch separate from the fractional filter phase.
+int64_t utc_ns_at(const mapping_t *m, int64_t tick)
+{
+    int64_t dt = tick - m->tick;
+    return (m->utc + dt) * 1000 + m->fraction_ns + dt / SECOND * m->ppb +
+           dt % SECOND * m->ppb / SECOND;
+}
+
+double predicted_sigma_us(const mapping_t *m, int64_t tick)
+{
+    double t = fmax(0, (tick - m->tick) / 1e6);
+    return sqrt(fmax(0, phase_var(m->phase_var, m->phase_rate_cov, m->rate_var, m->walk, t)));
+}
+
 static uint32_t sigma_ppb(double var)
 {
     return bound(1000 * sqrt(var));
@@ -207,6 +231,26 @@ static uint32_t sigma_ppb(double var)
 static int64_t fitted(const clock_fit_t *f)
 {
     return f->origin + llround(f->phase);
+}
+
+void clock_publish(mapping_t *m, const clock_fit_t *f, int64_t prior_ns, int32_t prior_ppb)
+{
+    int64_t phase = llround(f->phase);
+    m->tick = f->tick;
+    m->utc = f->tick + f->origin + phase;
+    m->fraction_ns = lround((f->phase - phase) * 1000);
+    m->ppb = lround(f->rate * 1000);
+    m->phase_var = f->xx;
+    m->phase_rate_cov = f->xy;
+    m->rate_var = f->yy;
+    m->phase_sigma = bound(sqrt(f->xx));
+    m->rate_sigma_ppb = sigma_ppb(f->yy);
+    m->uncertainty = bound(3 * sqrt(f->xx));
+    if (prior_ns) {
+        m->phase_correction_ns = utc_ns_at(m, m->tick) - prior_ns;
+        m->frequency_adjustment_ppb = m->ppb - prior_ppb;
+    }
+    m->samples++;
 }
 
 static void record_step(mapping_t *m, int64_t tick, int64_t error)
@@ -355,6 +399,7 @@ void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
     mapping_t *m = &r->map;
     if (m->source && tick <= m->tick)
         return;
+    int64_t prior_ns = m->source ? utc_ns_at(m, tick) : 0;
     int64_t raw = utc - tick;
     bool step = !m->source || llabs(utc - utc_at(*m, tick)) > EPOCH_GATE;
     m->serial_rate = false;
@@ -379,14 +424,9 @@ void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
             m->nmea_error = bound(3 * sqrt(r->bias_variance + noise));
         }
     }
-    m->utc = tick + fitted(&r->live);
-    m->ppb = lround(r->live.rate * 1000);
-    m->rate_sigma_ppb = sigma_ppb(r->live.yy);
+    clock_publish(m, &r->live, prior_ns, m->ppb);
     if (src == PPS)
         m->oscillator_rate_sigma = m->rate_sigma_ppb;
-    m->phase_sigma = bound(sqrt(r->live.xx));
-    m->uncertainty = bound(3 * sqrt(r->live.xx));
-    m->tick = tick;
     m->source = src;
     m->raw = raw;
     m->calibrated = r->cal_tick != 0;

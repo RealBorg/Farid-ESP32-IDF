@@ -51,7 +51,7 @@ static void ip_task(void *arg)
             continue;
         }
         if (query(&peer))
-            remote_time(peer.map);
+            remote_time(IP_SLOT, peer.map);
         else
             note("NTP upstream unavailable");
         vTaskDelay(pdMS_TO_TICKS(64000));

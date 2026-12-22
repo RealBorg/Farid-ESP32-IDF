@@ -6,6 +6,8 @@
 // Local times are nanoseconds from boot. IPv4 values are network-order bytes.
 typedef struct {
     mapping_t map;
+    clock_fit_t fit;
+    int64_t previous_pps_ns;
     int64_t local, utc, previous_rx, previous_tx;
     uint32_t ip;
 } ntp_peer_t;
@@ -21,5 +23,13 @@ bool broadcast_frame(uint8_t frame[RADIO_FRAME], uint32_t ip, uint8_t net, mappi
 int64_t frame_airtime_us(unsigned sf, unsigned bw, unsigned cr);
 int64_t capture_ns(int64_t anchor, uint32_t base, uint32_t per_us, uint32_t count, int64_t now);
 int64_t interpolate_ns(int64_t a, int64_t b, int64_t epoch, int64_t event);
-mapping_t select_time(const mapping_t *gnss, const mapping_t *radio, const mapping_t *ip,
-                      int64_t now);
+
+enum { GNSS_SLOT, IP_SLOT, RADIO_SLOT, RADIO_PEERS = 8, CLOCK_COUNT = RADIO_SLOT + RADIO_PEERS };
+typedef struct {
+    mapping_t clocks[CLOCK_COUNT];
+    unsigned selected, radio;
+    int64_t now;
+} clock_bank_t;
+uint64_t root_distance_us(const mapping_t *m, int64_t tick);
+void select_clocks(clock_bank_t *bank, int64_t now);
+const char *clock_kind(const mapping_t *m);

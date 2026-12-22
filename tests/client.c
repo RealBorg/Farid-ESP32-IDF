@@ -61,7 +61,10 @@ static void test_radio(void)
     assert(!radio_sample(&s, self, 9, f, sizeof f, NTP_NS));
     assert(s.previous_rx == NTP_NS && !s.map.source);
     assert(broadcast_frame(f, ip, 9, m, SECOND, t + 16 * NTP_NS, t + 13, 16));
+    s.previous_pps_ns = t + 813;
     assert(radio_sample(&s, self, 9, f, sizeof f, 17 * NTP_NS));
+    assert(s.map.pps_comparison && s.map.rx_minus_tx_ns == 800);
+    assert(utc_ns_at(&s.map, SECOND) == t + 13);
     assert(s.utc == t + 13 && s.local == NTP_NS && s.map.source == RADIO_TIME &&
            s.map.stratum == 2);
     assert(!radio_sample(&s, self, 9, f, sizeof f, 17 * NTP_NS));
@@ -71,7 +74,10 @@ static void test_radio(void)
     assert(!radio_sample(&s, self, 9, f, sizeof f, 49 * NTP_NS));
     assert(broadcast_frame(f, ip, 9, m, SECOND, t + 64 * NTP_NS, t + 48 * NTP_NS + 480000, 16));
     assert(radio_sample(&s, self, 9, f, sizeof f, 65 * NTP_NS));
-    assert(s.map.ppb == 10000 && fresh(s.map, 66 * SECOND) && !fresh(s.map, 98 * SECOND));
+    assert(!s.map.pps_comparison && s.map.samples == 2 && s.map.rate_sigma_ppb < 50000);
+    assert(s.map.phase_correction_ns > 470000 && s.map.frequency_adjustment_ppb == s.map.ppb);
+    assert(s.map.ppb >= 9998 && s.map.ppb <= 10000 && fresh(s.map, 66 * SECOND) &&
+           !fresh(s.map, 98 * SECOND));
     assert(!strcmp(ntp_reference(&s.map, 66 * SECOND), "LoRa"));
     assert(!strcmp(clock_source(s.map, 98 * SECOND), "HOLDOVER"));
 }
@@ -90,11 +96,32 @@ int main(void)
     mapping_t ip = {.source = IP_TIME, .tick = SECOND, .valid_until = 192 * SECOND};
     mapping_t radio = {.source = RADIO_TIME, .tick = SECOND, .valid_until = 48 * SECOND};
     mapping_t gnss = {.source = PPS, .tick = SECOND};
-    assert(select_time(&gnss, &radio, &ip, 2 * SECOND).source == PPS);
-    assert(select_time(&gnss, &radio, &ip, 4 * SECOND).source == RADIO_TIME);
-    assert(select_time(&gnss, &radio, &ip, 50 * SECOND).source == IP_TIME);
-    mapping_t expired = select_time(&gnss, &radio, &ip, 200 * SECOND);
-    assert(!strcmp(ntp_reference(&expired, 200 * SECOND), "LCL"));
+    clock_bank_t bank = {.clocks = {[GNSS_SLOT] = gnss, [RADIO_SLOT] = radio, [IP_SLOT] = ip}};
+    bank.clocks[GNSS_SLOT].uncertainty = 1;
+    bank.clocks[IP_SLOT].uncertainty = 2000;
+    bank.clocks[RADIO_SLOT].uncertainty = 1000;
+    select_clocks(&bank, 2 * SECOND);
+    assert(bank.selected == GNSS_SLOT);
+    select_clocks(&bank, 4 * SECOND);
+    assert(bank.selected == RADIO_SLOT);
+    bank.clocks[RADIO_SLOT + 1] = radio;
+    bank.clocks[RADIO_SLOT + 1].uncertainty = 960;
+    select_clocks(&bank, 5 * SECOND);
+    assert(bank.selected == RADIO_SLOT);
+    bank.clocks[RADIO_SLOT + 1].uncertainty = 600;
+    select_clocks(&bank, 6 * SECOND);
+    assert(bank.selected == RADIO_SLOT + 1 && bank.radio == bank.selected);
+    bank.clocks[IP_SLOT].uncertainty = 10;
+    bank.clocks[IP_SLOT].root_delay = 131;
+    select_clocks(&bank, 7 * SECOND);
+    assert(bank.selected == RADIO_SLOT + 1);
+    bank.clocks[IP_SLOT].root_delay = 0;
+    select_clocks(&bank, 8 * SECOND);
+    assert(bank.selected == IP_SLOT);
+    select_clocks(&bank, 50 * SECOND);
+    assert(bank.selected == IP_SLOT);
+    select_clocks(&bank, 200 * SECOND);
+    assert(!strcmp(ntp_reference(&bank.clocks[bank.selected], bank.now), "LCL"));
     test_udp();
     test_radio();
     puts("FARID IP and interleaved LoRa tests passed");

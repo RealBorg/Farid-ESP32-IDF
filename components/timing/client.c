@@ -56,44 +56,46 @@ static bool valid(const uint8_t *p, int mode, uint32_t self)
            ntp_read_ns(p + 40);
 }
 
-// Fit rate only between measurements of the same peer. Keep the local
-// timestamp of the actual observation, including the one-frame LoRa lag.
+// Each peer has a private Kalman state. Treat persistent radio latency and
+// upstream dispersion as systematic errors: averaging cannot remove them.
 static bool update(ntp_peer_t *s, source_t source, uint32_t ip, const uint8_t *p, int64_t local,
                    int64_t utc, int64_t delay, int64_t expiry)
 {
-    int64_t dt = local - s->local;
-    int32_t rate = 0;
-    uint32_t revision = s->map.revision;
-    bool continuous = s->local && s->ip == ip && local / 1000 <= s->map.valid_until;
+    int64_t tick = local / 1000;
+    bool continuous =
+        s->fit.tick && s->ip == ip && tick <= s->map.valid_until && s->map.stratum == p[1] + 1;
+    int64_t prior = 0;
     if (continuous) {
-        if (dt <= 0 || utc <= s->utc)
+        if (tick <= s->fit.tick || utc <= s->utc)
             return false;
-        int64_t error = utc - s->utc - dt;
-        if (llabs(error) > NTP_NS / 4)
+        prior = utc_ns_at(&s->map, tick);
+        if (llabs(utc - local % 1000 - prior) > NTP_NS / 4)
             return false;
-        rate = s->map.ppb;
-        double observed = (double)error * NTP_NS / dt;
-        if (fabs(observed) <= 500000)
-            rate = lround(s->map.pairs < 2 ? observed : 0.75 * rate + 0.25 * observed);
-    } else
-        revision++;
+    } else {
+        s->fit = (clock_fit_t){0};
+    }
+    // Provisional oscillator random walk in ppm²/s. High-delay network
+    // measurements get lower weight. Keep the 1 ms radio bias allowance.
+    const double walk = 0.0001;
+    double sigma = source == RADIO_TIME ? 10.0 : fmax(1.0, delay / 2000.);
+    int64_t offset = utc - local;
+    clock_observe(&s->fit, tick, offset / 1000, (offset % 1000) / 1000., sigma * sigma, walk, 0,
+                  2500);
     int64_t root = (int32_t)get32(p + 4) + delay * 65536 / NTP_NS;
-    int32_t uncertainty =
-        (get32(p + 8) * SECOND + 65535) / 65536 + (source == RADIO_TIME ? 1000 : 2);
-    s->map = (mapping_t){.source = source,
-                         .tick = local / 1000,
-                         .utc = (utc - local % 1000 + 500) / 1000,
-                         .reference_utc = utc / 1000,
-                         .valid_until = expiry / 1000,
-                         .ppb = rate,
-                         .revision = revision,
-                         .pairs = continuous ? s->map.pairs + 1 : 1,
-                         .rate_sigma_ppb = 50000,
-                         .upstream = ip,
-                         .leap = p[0] >> 6,
-                         .stratum = p[1] + 1,
-                         .root_delay = root > 0 ? root : 0,
-                         .uncertainty = uncertainty};
+    mapping_t next = {.source = source,
+                      .raw = offset / 1000,
+                      .valid_until = expiry / 1000,
+                      .walk = walk,
+                      .revision = s->map.revision + !continuous,
+                      .samples = continuous ? s->map.samples : 0,
+                      .upstream = ip,
+                      .leap = p[0] >> 6,
+                      .stratum = p[1] + 1,
+                      .root_delay = root > 0 ? root : 0};
+    clock_publish(&next, &s->fit, prior, s->map.ppb);
+    next.reference_utc = next.utc;
+    next.uncertainty += (get32(p + 8) * SECOND + 65535) / 65536 + (source == RADIO_TIME ? 1000 : 2);
+    s->map = next;
     s->local = local;
     s->utc = utc;
     s->ip = ip;
@@ -176,21 +178,59 @@ bool radio_sample(ntp_peer_t *s, uint32_t self, uint8_t net, const uint8_t *f, s
                   llabs((tx - prev) - (rx - s->previous_rx)) < NTP_NS / 4;
     bool ok = paired && update(s, RADIO_TIME, ip, p, s->previous_rx, prev, 0, rx + 2 * interval);
     s->ip = ip;
+    if (ok && s->previous_pps_ns) {
+        s->map.pps_comparison = true;
+        s->map.rx_minus_tx_ns = s->previous_pps_ns - prev;
+    }
+    s->previous_pps_ns = 0;
     s->previous_rx = rx;
     s->previous_tx = tx;
     return ok;
 }
 
-mapping_t select_time(const mapping_t *gnss, const mapping_t *radio, const mapping_t *ip,
-                      int64_t now)
+const char *clock_kind(const mapping_t *m)
 {
-    if (strcmp(ntp_reference(gnss, now), "LCL"))
-        return *gnss;
-    if (fresh(*radio, now))
-        return *radio;
-    if (fresh(*ip, now))
-        return *ip;
-    // Keep reporting local holdover from the most recent anchor after expiry.
-    const mapping_t *last = radio->tick > gnss->tick ? radio : gnss;
-    return ip->tick > last->tick ? *ip : *last;
+    if (!m->source)
+        return "none";
+    return m->source == RADIO_TIME ? "lora" : m->source == IP_TIME ? "ntp" : "gnss";
+}
+
+uint64_t root_distance_us(const mapping_t *m, int64_t tick)
+{
+    if (!strcmp(ntp_reference(m, tick), "LCL"))
+        return UINT64_MAX;
+    return dispersion_us(m, tick) + (m->root_delay * SECOND + 131071) / 131072;
+}
+
+// Retain the incumbent unless another live clock improves distance by 10%.
+// Rank independent peers within the LoRa group as well as across transports.
+static unsigned best(const clock_bank_t *b, unsigned start, unsigned incumbent)
+{
+    unsigned winner = start;
+    uint64_t score = UINT64_MAX, current = UINT64_MAX;
+    for (unsigned i = start; i < CLOCK_COUNT; i++) {
+        const mapping_t *m = &b->clocks[i];
+        if (!m->source)
+            continue;
+        uint64_t d = root_distance_us(m, b->now);
+        if (i == incumbent)
+            current = d;
+        if (d < score ||
+            (d == UINT64_MAX && score == UINT64_MAX && m->tick > b->clocks[winner].tick)) {
+            winner = i;
+            score = d;
+        }
+    }
+    if (current != UINT64_MAX && score >= current - current / 10)
+        return incumbent;
+    return winner;
+}
+
+void select_clocks(clock_bank_t *bank, int64_t now)
+{
+    bank->now = now;
+    bank->radio = best(bank, RADIO_SLOT, bank->radio);
+    bank->selected = best(bank, GNSS_SLOT, bank->selected);
+    if (bank->selected >= RADIO_SLOT)
+        bank->radio = bank->selected;
 }

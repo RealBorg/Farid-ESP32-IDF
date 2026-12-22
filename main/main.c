@@ -176,7 +176,7 @@ void app_main(void)
             sample = now + 10 * SECOND;
         }
         if (now >= save) {
-            mapping_t m = snapshot();
+            mapping_t m = gnss_snapshot();
             if (fresh(m, esp_timer_get_time()))
                 save_clock(m);
             save = now + 900 * SECOND;

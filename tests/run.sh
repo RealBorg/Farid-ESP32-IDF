@@ -9,6 +9,9 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
   tests/client.c components/timing/*.c -lm -o "$tmp/client"
 "$tmp/client"
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain -Icomponents/timing/include \
+  tests/report.c main/clock_report.c components/timing/*.c -lm -o "$tmp/report"
+"$tmp/report" | python3 tests/report.py
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain tests/controls.c -lm -o "$tmp/controls"
 "$tmp/controls"
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain -D_POSIX_C_SOURCE=200809L tests/actions.c main/track_file.c -lm -o "$tmp/actions"

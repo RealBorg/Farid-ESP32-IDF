@@ -1,0 +1,19 @@
+import json
+import sys
+
+empty, live, stale = map(json.loads, sys.stdin)
+assert empty["selected_clock"] == "none"
+assert not any(empty["clocks"].values())
+assert not empty["lora_peers"]
+assert live["selected_clock"] == "gnss"
+assert live["comparison_tick_us"] == 2000000
+assert live["clocks"]["gnss"]["utc_ns"] == 225
+assert live["comparisons_ns"] == dict(lora_minus_gnss=2002, ntp_minus_gnss=1001, lora_minus_ntp=1001)
+assert len(live["lora_peers"]) == 8
+assert live["lora_peers"]["192.168.1.102"] == live["clocks"]["lora"]
+assert live["lora_peers"]["192.168.1.103"]["rx_minus_tx_ns"] == 827
+assert live["lora_peers"]["192.168.1.109"]["minus_selected_ns"] == 9009
+assert live["lora_peers"]["192.168.1.103"]["minus_gnss_ns"] == 3003
+assert all(v is None for v in stale["comparisons_ns"].values())
+assert all(v["stratum"] == 16 for v in stale["clocks"].values())
+print("FARID simultaneous clock reporting tests passed")

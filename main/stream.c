@@ -42,7 +42,7 @@ void read_block(block_t *b)
 
 void publish_block(const block_t *b)
 {
-    mapping_t m = snapshot();
+    mapping_t m = gnss_snapshot();
     position_t nav = b->nav;
     xSemaphoreTake(lock, portMAX_DELAY);
     latest = *b;
@@ -178,7 +178,7 @@ void navigation(int page, cJSON *o, position_t *pos)
         }
     }
     if (page == GNSS || page == NAV_STAT) {
-        cJSON_AddNumberToObject(o, "gps_baud", snapshot().baud);
+        cJSON_AddNumberToObject(o, "gps_baud", gnss_snapshot().baud);
         cJSON_AddNumberToObject(o, "queue_drops", atomic_load(&drops));
         cJSON_AddNumberToObject(o, "tcp_clients", atomic_load(&connected));
     }

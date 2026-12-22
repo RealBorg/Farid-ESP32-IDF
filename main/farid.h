@@ -1,7 +1,7 @@
 #pragma once
 #include "board.h"
 #include "settings.h"
-#include "timing.h"
+#include "ntp_client.h"
 void receiver_start(void);
 mapping_t snapshot(void);
 void network_start(void);
@@ -38,7 +38,10 @@ void sleep_request(bool shutdown, void (*accepted)(void));
 void reboot_request(void (*accepted)(void));
 bool upload_config(const char *data);
 char *download_clockstate(void);
-void remote_time(mapping_t m);
+void remote_time(unsigned slot, mapping_t m);
+mapping_t clock_snapshot(clock_bank_t *copy, activity_t *activity);
+mapping_t gnss_snapshot(void);
+mapping_t broadcast_snapshot(void);
 void discard_radio_edges(void);
 int64_t radio_edge_ns(void);
 int64_t pps_event_ns(int64_t event);

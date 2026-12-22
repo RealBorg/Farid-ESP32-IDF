@@ -15,6 +15,13 @@ typedef struct {
     uint32_t upstream, root_delay; // IPv4 bytes in network order, delay in NTP 16.16
     uint8_t stratum, leap;
     int64_t valid_until;
+    // Signed correction applied at the last observation, independent of epoch.
+    int64_t phase_correction_ns, rx_minus_tx_ns;
+    bool pps_comparison;
+    int32_t frequency_adjustment_ppb;
+    int16_t fraction_ns;
+    double phase_var, phase_rate_cov, rate_var;
+    uint32_t samples;
     bool calibrated, holdover, satellite;
     int64_t pps_tick, reference_utc, nmea_residual;
     uint32_t hold_error, nmea_error, serial_rate_sigma, oscillator_rate_sigma;
@@ -27,6 +34,11 @@ typedef struct {
     double phase, rate, xx, xy, yy;
     int64_t tick, origin;
 } clock_fit_t;
+void clock_observe(clock_fit_t *f, int64_t tick, int64_t offset, double fraction_us, double noise,
+                   double q, double seed, double seed_var);
+void clock_publish(mapping_t *m, const clock_fit_t *fit, int64_t prior_ns, int32_t prior_ppb);
+int64_t utc_ns_at(const mapping_t *m, int64_t tick);
+double predicted_sigma_us(const mapping_t *m, int64_t tick);
 typedef struct {
     int64_t samples[SERIAL_SAMPLES];
     unsigned count, next;

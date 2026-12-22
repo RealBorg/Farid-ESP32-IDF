@@ -1,4 +1,5 @@
 #include "policy.h"
+#include "clock_report.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <stdatomic.h>
@@ -51,10 +52,17 @@ static void serve(void *arg)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
+static bool send_report(void *req, const char *data, size_t len)
+{
+    return httpd_resp_send_chunk(req, data, len) == ESP_OK;
+}
+
 static esp_err_t status(httpd_req_t *req)
 {
-    mapping_t m = snapshot();
-    int64_t now = esp_timer_get_time();
+    // One httpd task serves this synchronous handler. Copy before any I/O.
+    static clock_bank_t report;
+    mapping_t m = clock_snapshot(&report, NULL);
+    int64_t now = report.now;
     char body[1536], epoch[32] = "null", dispersion[32] = "null";
     char estimate[288] = "";
     if (m.nmea_ready)
@@ -83,7 +91,7 @@ static esp_err_t status(httpd_req_t *req)
         "\"nmea_sigma_us\":%" PRIu32 ",\"pps_sigma_us\":%" PRIu32 ","
         "\"precision\":%d,\"dispersion_us\":%s,\"phase_sigma_us\":%" PRIu32
         ",\"frequency_sigma_ppb\":%" PRIu32 ",\"pps_age_us\":%" PRId64 ",\"hold_error_us\":%" PRIu32
-        ",\"oscillator_rate_sigma_ppb\":%" PRIu32 ",\"rate_walk_ppm2_s\":%.6g%s}",
+        ",\"oscillator_rate_sigma_ppb\":%" PRIu32 ",\"rate_walk_ppm2_s\":%.6g%s",
         clock_source(m, now), ntp_reference(&m, now),
         !strcmp(ntp_reference(&m, now), "LCL") ? "false" : "true", peer,
         (unsigned)(!strcmp(ntp_reference(&m, now), "LCL") ? 16
@@ -99,7 +107,9 @@ static esp_err_t status(httpd_req_t *req)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, body, n);
+    if (!send_report(req, body, n) || !clock_report(&report, send_report, req))
+        return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0);
 }
 // The IDF event loop owns link state and all stop/start/reconnect decisions.
 static ESP_EVENT_DEFINE_BASE(HOME_EVENT);
@@ -281,7 +291,7 @@ void network_start(void)
     ip_client_start();
     if (!network_select(LINK_AUTO))
         note("Wi-Fi start failed");
-    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(serve, "ntp", 4096, NULL, 16, NULL, 1) == pdPASS
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(serve, "ntp", 6144, NULL, 16, NULL, 1) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);
     httpd_handle_t http;
