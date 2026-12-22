@@ -1,6 +1,7 @@
 #include "screen.h"
 #include "policy.h"
 #include "controls.h"
+#include "menu.h"
 #include "farid.h"
 #include "pages.h"
 #include "fonts.h"
@@ -15,15 +16,22 @@
 static i2c_master_dev_handle_t oled;
 static uint8_t frame[1025] = {0x40};
 static int page, menu = -1;
-static bool dim, off;
-static const char *actions[] = {"Back", "Related page", "Select page", "Brightness", "Screen off"};
-#define ACTIONS 5
-static int related(void)
+static bool off;
+static const char *actions[] = {
+    "SEND BEACON",   "ENABLE WIFI AP", "ENABLE WIFI STA", "DISABLE WIFI",
+    "SAVE TRACKING", "STANDBY",        "POWER OFF",       "BACK"};
+static enum action items[8];
+static int count;
+static const char *notice;
+static int64_t until;
+
+static void feedback(const char *msg)
 {
-    static const int links[PAGES] = {DETAIL, TIME_PAGE, LOG, SYSTEM, RADIO_STAT, RADIO, NAV_STAT,
-                                     ECI,    ECEF,      SKY, NAV,    NAV,        MOON,  SUN};
-    return links[page];
+    notice = msg;
+    until = esp_timer_get_time() + 2 * SECOND;
+    note("%s", msg);
 }
+
 static bool send_bytes(const uint8_t *b, int n)
 {
     return i2c_master_transmit(oled, b, n, 80) == ESP_OK;
@@ -34,9 +42,8 @@ static bool init(void)
     vTaskDelay(pdMS_TO_TICKS(100));
     gpio_set_level(21, 1);
     vTaskDelay(pdMS_TO_TICKS(50));
-    uint8_t cmd[] = {0,    0xae, 0x20,           0,    0x40, 0xa1, 0xc8, 0xa8, 63,
-                     0xd3, 0,    0xda,           0x12, 0xd5, 0x80, 0xd9, 0xf1, 0xdb,
-                     0x30, 0x81, dim ? 12 : 150, 0xa4, 0xa6, 0x8d, 0x14, 0xaf};
+    uint8_t cmd[] = {0,    0xae, 0x20, 0,    0x40, 0xa1, 0xc8, 0xa8, 63,   0xd3, 0,    0xda, 0x12,
+                     0xd5, 0x80, 0xd9, 0xf1, 0xdb, 0x30, 0x81, 150,  0xa4, 0xa6, 0x8d, 0x14, 0xaf};
     return send_bytes(cmd, sizeof cmd);
 }
 static void row(int y, const char *s, bool inverse)
@@ -44,6 +51,11 @@ static void row(int y, const char *s, bool inverse)
     uint8_t *p = frame + 1 + y * 128;
     for (int x = 1; *s && x <= 124; x += 5, s++) {
         unsigned ch = (unsigned char)*s;
+        if (ch == 0xc2 && (unsigned char)s[1] == 0xa7) {
+            s++;
+            memcpy(p + x, (uint8_t[]){0x1a, 0x25, 0x49, 0x32}, 4);
+            continue;
+        }
         if (ch == 0xc2 && (unsigned char)s[1] == 0xb0) {
             s++;
             memcpy(p + x, (uint8_t[]){2, 5, 2, 0}, 4);
@@ -59,15 +71,14 @@ static void render(void)
 {
     memset(frame + 1, 0, 1024);
     if (menu >= 0) {
-        row(0, titles[page], true);
-        if (menu < ACTIONS) {
-            for (int i = 0; i < ACTIONS; i++)
-                row(i + 1, i == 1 ? titles[related()] : actions[i], menu == i);
-        } else {
-            for (int i = 0; i < 6; i++)
-                row(i + 1, titles[(menu - ACTIONS + i) % PAGES], i == 0);
-        }
-        row(7, "CLICK NEXT / HOLD SELECT", false);
+        row(0, "ACTIONS", true);
+        for (int i = 0; i < count; i++)
+            row(i + 1, actions[items[i]], menu == i);
+        return;
+    }
+    if (notice && esp_timer_get_time() < until) {
+        row(0, "FARID", true);
+        row(3, notice, false);
         return;
     }
     static daily_t cache[2];
@@ -116,33 +127,47 @@ static void press(bool hold)
         send_bytes(on, sizeof on);
         return;
     }
+    notice = NULL;
     if (menu < 0) {
-        if (hold)
+        if (hold) {
+            enum link_mode mode = network_mode();
+            count = menu_items(items, mode == LINK_AP, mode == LINK_STA);
             menu = 0;
-        else
+        } else
             page = (page + 1) % PAGES;
         return;
     }
     if (!hold) {
-        menu = menu < ACTIONS ? (menu + 1) % ACTIONS : ACTIONS + (menu - ACTIONS + 1) % PAGES;
+        menu = (menu + 1) % count;
         return;
     }
-    if (menu == 2) {
-        menu = ACTIONS + page;
-        return;
-    }
-    if (menu >= ACTIONS)
-        page = menu - ACTIONS;
-    else if (menu == 1)
-        page = related();
-    else if (menu == 3) {
-        dim = !dim;
-        uint8_t b[] = {0, 0x81, dim ? 12 : 150};
-        send_bytes(b, sizeof b);
-    } else if (menu == 4) {
-        sleep_screen();
-    }
+    enum action selected = items[menu];
     menu = -1;
+    switch (selected) {
+    case BEACON:
+        feedback(send_beacon() ? "BEACON QUEUED" : "NO FIX OR RADIO BUSY");
+        break;
+    case AP_ON:
+    case STA_ON:
+    case WIFI_OFF: {
+        enum link_mode mode = selected == AP_ON    ? LINK_AP
+                              : selected == STA_ON ? LINK_STA
+                                                   : LINK_OFF;
+        feedback(network_select(mode) ? "WIFI MODE SET" : "CHECK WIFI CONFIG");
+        break;
+    }
+    case SAVE_TRACK:
+        feedback(tracks_save() ? "TRACK SAVED" : "SAVE FAILED OR BUSY");
+        break;
+    case STANDBY:
+    case POWER_OFF:
+        sleep_screen();
+        device_sleep(selected == POWER_OFF);
+        press(false); // Turn the OLED back on without changing page.
+        break;
+    case BACK:
+        break;
+    }
 }
 static void display_task(void *arg)
 {
@@ -155,7 +180,7 @@ static void display_task(void *arg)
         if (event != NONE) {
             press(event == HOLD);
             next = 0;
-            last = now;
+            last = now = esp_timer_get_time();
         }
         if (menu >= 0 && now - last > 20 * SECOND) {
             menu = -1;

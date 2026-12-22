@@ -1,4 +1,6 @@
 #include "policy.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <stdatomic.h>
 #include "farid.h"
 #include "pages.h"
@@ -8,7 +10,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
-#include "freertos/FreeRTOS.h"
+#include "esp_wifi_default.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include <inttypes.h>
@@ -67,7 +69,8 @@ static esp_err_t status(httpd_req_t *req)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
     int n = snprintf(
         body, sizeof body,
-        "{\"source\":\"%s\",\"reference_id\":\"%s\",\"ntp_available\":true,\"synchronized\":%s,\"utc_us\":%s,\"age_us\":%" PRId64 ","
+        "{\"source\":\"%s\",\"reference_id\":\"%s\",\"ntp_available\":true,\"synchronized\":%s,"
+        "\"utc_us\":%s,\"age_us\":%" PRId64 ","
         "\"frequency_ppb\":%" PRId32 ",\"uncertainty_us\":%" PRId32 ",\"pps_pairs\":%" PRIu32 ","
         "\"gps_baud\":%" PRIu32 ",\"wire_delay_us\":%" PRId32 ",\"latency_calibrated\":%s,"
         "\"effective_latency_us\":%" PRId32 ",\"phase_resets\":%" PRIu32
@@ -81,10 +84,9 @@ static esp_err_t status(httpd_req_t *req)
         ntp_reference(&m, now)[0] == 'L' ? "false" : "true", epoch,
         m.source ? now - m.tick : INT64_C(-1), m.ppb, m.uncertainty, m.pairs, m.baud, m.wire,
         m.calibrated ? "true" : "false", m.wire + m.latency - m.nmea_bias + settings.calibration,
-        m.revision, m.raw, m.step, m.step_tick, m.tick,
-        m.nmea_sigma, m.pps_sigma, ntp_precision, dispersion, m.phase_sigma, m.rate_sigma_ppb,
-        m.pps_tick ? now - m.pps_tick : INT64_C(-1), m.hold_error, m.oscillator_rate_sigma, m.walk,
-        estimate);
+        m.revision, m.raw, m.step, m.step_tick, m.tick, m.nmea_sigma, m.pps_sigma, ntp_precision,
+        dispersion, m.phase_sigma, m.rate_sigma_ppb, m.pps_tick ? now - m.pps_tick : INT64_C(-1),
+        m.hold_error, m.oscillator_rate_sigma, m.walk, estimate);
     if (n < 0 || (size_t)n >= sizeof body)
         return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
@@ -93,13 +95,74 @@ static esp_err_t status(httpd_req_t *req)
 }
 // The IDF event loop owns link state and all stop/start/reconnect decisions.
 static ESP_EVENT_DEFINE_BASE(HOME_EVENT);
-static atomic_bool enabled;
+static atomic_int active, policy;
+static bool auto_stopped;
 static atomic_int distance = -1;
 static bool connected, connecting;
+static SemaphoreHandle_t switched;
+static esp_netif_t *ap;
+
+enum link_mode network_mode(void)
+{
+    return active;
+}
+enum link_mode network_policy(void)
+{
+    return policy;
+}
 bool wifi_enabled(void)
 {
-    return enabled;
+    return active != LINK_OFF;
 }
+
+// Menu requests are serialized on the IDF event loop with driver callbacks.
+// The OLED task is the sole requester, including suspend and resume.
+bool network_select(enum link_mode mode)
+{
+    if (!switched)
+        return mode == LINK_OFF;
+    if (mode == LINK_AP && (strlen(settings.password) < 8 || strlen(settings.password) > 64))
+        return false;
+    if (esp_event_post(HOME_EVENT, 1, &mode, sizeof mode, pdMS_TO_TICKS(500)) != ESP_OK)
+        return false;
+    xSemaphoreTake(switched, portMAX_DELAY);
+    return policy == (int)mode && (mode == LINK_AUTO || active == (int)mode);
+}
+
+static bool switch_to(enum link_mode mode)
+{
+    if (active == (int)mode)
+        return true;
+    if (active != LINK_OFF && esp_wifi_stop() != ESP_OK)
+        return false;
+    active = LINK_OFF;
+    connected = connecting = false;
+    station_ip(0);
+    distance = -1;
+    if (mode == LINK_OFF)
+        return true;
+    wifi_config_t cfg = {0};
+    bool access = mode == LINK_AP;
+    if (access) {
+        memcpy(cfg.ap.ssid, settings.ssid, sizeof cfg.ap.ssid);
+        cfg.ap.ssid_len = strlen(settings.ssid);
+        memcpy(cfg.ap.password, settings.password, sizeof cfg.ap.password);
+        cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        cfg.ap.max_connection = 4;
+        cfg.ap.channel = 1;
+    } else {
+        memcpy(cfg.sta.ssid, settings.ssid, sizeof cfg.sta.ssid);
+        memcpy(cfg.sta.password, settings.password, sizeof cfg.sta.password);
+    }
+    if (esp_wifi_set_mode(access ? WIFI_MODE_AP : WIFI_MODE_STA) ||
+        esp_wifi_set_config(access ? WIFI_IF_AP : WIFI_IF_STA, &cfg) || esp_wifi_start())
+        return false;
+    active = mode;
+    if (!access)
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
+    return true;
+}
+
 int home_distance(void)
 {
     return distance;
@@ -107,12 +170,32 @@ int home_distance(void)
 
 void network_poll(void)
 {
-    if (settings.home_set)
+    if (settings.home_set && policy == LINK_AUTO)
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_post(HOME_EVENT, 0, NULL, 0, 0));
 }
 
 static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    if (base == HOME_EVENT && id == 1) {
+        enum link_mode next = *(enum link_mode *)data;
+        if (next == LINK_OFF)
+            auto_stopped = policy == LINK_AUTO && active == LINK_OFF;
+        enum link_mode desired = next == LINK_AUTO ? (auto_stopped ? LINK_OFF : LINK_STA) : next;
+        bool ok = switch_to(desired);
+        policy = ok ? (int)next : active;
+        xSemaphoreGive(switched);
+        return;
+    }
+    if (active == LINK_AP) {
+        if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
+            esp_netif_ip_info_t info;
+            if (esp_netif_get_ip_info(ap, &info) == ESP_OK)
+                station_ip(info.ip.addr);
+        }
+        return;
+    }
+    if (policy == LINK_OFF || (active == LINK_OFF && base != HOME_EVENT))
+        return;
     if (base == IP_EVENT) {
         ip_event_got_ip_t *ip = data;
         station_ip(ip->ip_info.ip.addr);
@@ -129,24 +212,17 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
             return;
         connected = connecting = false;
         station_ip(0);
-        if (!enabled)
-            return;
     }
     position_t p;
-    bool valid = settings.home_set && current_position(&p);
+    bool enabled = active == LINK_STA;
+    bool valid = policy == LINK_AUTO && settings.home_set && current_position(&p);
     double meters =
         valid ? distance_m(p.lat, p.lon, settings.home_latitude, settings.home_longitude) : -1;
     distance = valid ? (int)lround(meters) : -1;
     bool run = want_wifi(locate(valid, meters), enabled, connected);
     if (run != enabled) {
-        esp_err_t err = run ? esp_wifi_start() : esp_wifi_stop();
-        if (ESP_ERROR_CHECK_WITHOUT_ABORT(err) == ESP_OK) {
-            enabled = run;
-            connecting = false;
-            if (run)
-                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
-            note("Wi-Fi %s at %d m", run ? "on" : "off", home_distance());
-        }
+        if (switch_to(run ? LINK_STA : LINK_OFF))
+            note("Wi-Fi %s at %.0f m", run ? "on" : "off", meters);
     } else if (run && !connected && !connecting) {
         connecting = ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect()) == ESP_OK;
     }
@@ -163,20 +239,27 @@ void network_start(void)
         if (settings.dns.ip.u_addr.ip4.addr)
             ESP_ERROR_CHECK(esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &settings.dns));
     }
+    ap = esp_netif_create_default_wifi_ap();
+    switched = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(ap && switched ? ESP_OK : ESP_ERR_NO_MEM);
+    if (settings.address.ip.addr) {
+        esp_netif_ip_info_t info = settings.address;
+        info.gw = info.ip;
+        esp_err_t err = esp_netif_dhcps_stop(ap);
+        if (err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+            ESP_ERROR_CHECK(err);
+        ESP_ERROR_CHECK(esp_netif_set_ip_info(ap, &info));
+        ESP_ERROR_CHECK(esp_netif_dhcps_start(ap));
+    }
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, events, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, events, NULL));
-    wifi_config_t cfg = {0};
-    memcpy(cfg.sta.ssid, settings.ssid, sizeof cfg.sta.ssid);
-    memcpy(cfg.sta.password, settings.password, sizeof cfg.sta.password);
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_event_handler_register(HOME_EVENT, 0, events, NULL));
-    enabled = true;
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_event_handler_register(HOME_EVENT, 1, events, NULL));
+    if (!network_select(LINK_AUTO))
+        note("Wi-Fi start failed");
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(serve, "ntp", 4096, NULL, 16, NULL, 1) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);

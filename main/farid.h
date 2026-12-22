@@ -21,3 +21,12 @@ int cpu_mhz(void);
 void network_poll(void);
 bool wifi_enabled(void);
 int home_distance(void);
+
+enum link_mode { LINK_OFF, LINK_STA, LINK_AP, LINK_AUTO };
+enum link_mode network_mode(void);
+enum link_mode network_policy(void);
+bool network_select(enum link_mode mode);
+bool send_beacon(void);
+void receiver_pause(bool pause);
+void radio_pause(bool pause);
+void device_sleep(bool shutdown);

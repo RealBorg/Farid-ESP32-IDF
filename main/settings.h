@@ -11,6 +11,9 @@ typedef struct {
     uint32_t baud;
     int32_t calibration;
     uint8_t pps;
+    uint32_t beacon_interval, tracking_autosave;
+    uint8_t lora_channel, lora_bw, lora_sf, lora_cr, lora_pwr, lora_netid;
+    uint16_t lora_addr;
 } settings_t;
 
 extern settings_t settings; // Immutable after startup.

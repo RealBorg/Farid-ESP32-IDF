@@ -16,6 +16,21 @@ SCHEMA.update(dict.fromkeys(HOME, "string"))
 SCHEMA.update(gps_baud="u32", pps="u8", calibration_us="i32")
 
 
+OPTIONS = {
+    # Encoding, minimum, maximum, default
+    "beacon_interval": ("u32", 0, 4294967295, 0),
+    "lora_channel": ("u8", 0, 80, 18),
+    "lora_bw": ("u8", 0, 2, 0),
+    "lora_sf": ("u8", 7, 12, 7),
+    "lora_cr": ("u8", 1, 4, 1),
+    "lora_pwr": ("u8", 10, 22, 22),
+    "lora_netid": ("u8", 0, 255, 0),
+    "lora_addr": ("u16", 0, 65535, 0),
+    "tracking_autosave": ("u32", 0, 4294967295, 0),
+}
+SCHEMA.update({k: spec[0] for k, spec in OPTIONS.items()})
+
+
 def validate(path):
     with path.open(encoding="utf-8", newline="") as stream:
         rows = csv.reader(stream, strict=True)
@@ -32,6 +47,11 @@ def validate(path):
             values[key] = value
     if not values.keys() & HOME.keys():  # Pre-HOME CSV
         values.update(dict.fromkeys(HOME, ""))
+    for key, (_, low, high, default) in OPTIONS.items():
+        v = values.setdefault(key, str(default))
+        if not re.fullmatch("[0-9]+", v) or not low <= int(v) <= high:
+            raise ValueError(f"{key} must be {low}..{high}")
+        values[key] = str(int(v))
     if values.keys() != SCHEMA.keys():
         raise ValueError("missing fields: " + ", ".join(SCHEMA.keys() - values.keys()))
     if any(values[key] for key in HOME):
@@ -62,6 +82,20 @@ def validate(path):
         if values["dns"]:
             ipaddress.IPv4Address(values["dns"])
 
+    return values
+
+
+def prepare(path, target):
+    values = validate(path)
+    with target.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["key", "type", "encoding", "value"])
+        writer.writerow(["farid", "namespace", "", ""])
+        for key, encoding in SCHEMA.items():
+            # NVS allows 15 bytes per key.
+            name = "track_autosave" if key == "tracking_autosave" else key
+            writer.writerow([name, "data", encoding, values[key]])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -77,8 +111,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "settings.csv"
         image = Path(tmp) / "config.bin"
-        source.write_bytes(args.csv.read_bytes())
-        validate(source)
+        prepare(args.csv, source)
         subprocess.run([sys.executable, "-m", "esp_idf_nvs_partition_gen", "generate",
                         str(source), str(image), "0x6000"], check=True)
         if image.stat().st_size != 0x6000:

@@ -42,6 +42,8 @@ for page in pages + ["gnss"]:
     if page == "sys_log":
         assert len(data["events"]) <= 7
     if page == "nav_track":
+        assert 0 <= data["unsaved"] <= data["points"] <= 1440
+        assert data["mounted"]
         assert data["interval_s"] == 60 and len(data["recent"]) <= 6
     if page == "lora":
         assert set(data) == {"messages"}
@@ -71,7 +73,9 @@ for page in pages + ["gnss"]:
                 assert data["nmea_rate_sigma_ppb"] < data["oscillator_rate_sigma_ppb"]
             assert "nmea_residual_us" in data and "nmea_bias_us" in data
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
-assert fetch("nav_track.csv").startswith(b"unix,")
+for path in ("nav_track.csv", "track.csv"):
+    track = fetch(path)
+    assert track.startswith(b"unix,") and track.count(b"unix,") == 1
 print("HTTP pages passed")
 with socket.create_connection((host, 2947), timeout=10) as sock:
     with sock.makefile("rb") as stream:

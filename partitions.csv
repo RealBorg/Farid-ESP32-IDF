@@ -4,3 +4,4 @@ phy_init,data,phy,,0x1000
 factory,app,factory,,1500K
 farid_cfg,data,nvs,,0x6000
 farid_state,data,nvs,,0x6000
+tracks,data,littlefs,,12M

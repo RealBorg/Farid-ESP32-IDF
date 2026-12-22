@@ -23,7 +23,14 @@ Run `idf.py set-target esp32s3` once when migrating from the previous layout.
 It resets local build settings. Keep any old sdkconfig backups private because
 they may contain credentials. The new build uses `partitions.csv`. The app
 and system NVS retain their offsets. Two 24 KiB NVS partitions follow the app.
-The FARID menu controls initial uncertainty, unprovisioned PPS capture and optional LoRa TX.
+The FARID menu controls initial uncertainty, unprovisioned PPS capture and HTTP LoRa TX.
+The component manager downloads joltwallet/littlefs 1.20.2 on the first build.
+A new 12 MiB LittleFS partition named `tracks` starts at 0x193000.
+For the first upgrade use `idf.py flash` to install the new partition table.
+Subsequent updates can use `app-flash`. There is no need to erase flash.
+The first mount formats an erased partition only. If nonblank data prevents
+mounting, back it up before erasing just the tracks partition. RAM tracking
+still works without a mounted filesystem.
 
 **Back up the board first.** Flashing replaces the existing bootloader,
 partition table and application. Copy any MicroPython files, settings and
@@ -138,9 +145,32 @@ not save receiver settings to flash. GPIO assignments are specific to V4.3.
 
 The SSD1306 uses GPIO36 for Vext, GPIO21 for display reset, and GPIO17/18
 for SDA/SCL. Click USER (GPIO0) to advance. Hold for more than 500 ms to open
-the context menu. Click to move and hold to select. Jump to the related page,
-select a page by name, dim the screen or turn it off. A press wakes the screen.
-An idle menu closes after 20 seconds.
+the context menu. Click to move and hold to select. An idle menu closes
+after 20 seconds. The first press after OLED timeout only wakes the screen.
+
+| Action | Behavior |
+| --- | --- |
+| SEND BEACON | Queue a plaintext LoRa beacon with fresh position and time. |
+| ENABLE WIFI AP | Start a WPA2-PSK access point with DHCP. Hidden in AP mode. |
+| ENABLE WIFI STA | Connect to the provisioned network. Hidden while STA is running. |
+| DISABLE WIFI | Stop the active interface. Hidden while stopped. |
+| SAVE TRACKING | Append unsaved points to LittleFS. |
+| STANDBY | Stop Wi-Fi, turn off the screen, sleep the SX1262 and pull GNSS WAKE low. Light sleep retains the track in RAM. |
+| POWER OFF | Shut down GNSS, OLED and radio power, then enter deep sleep. |
+| BACK | Close the menu. |
+
+AP and STA share the configured `ssid`, `password` and static `ip`. The AP
+uses its own IP as gateway and defaults to 192.168.4.1 if `ip` is empty.
+Use a WPA2 passphrase. Empty passwords cannot start an AP. Remember that
+the AP advertises the same SSID as the station network. A manual Wi-Fi
+choice overrides HOME until reboot.
+
+Release USER after choosing either sleep action. Press USER again to wake.
+Standby restores the Wi-Fi policy and page and reacquires GNSS time with a
+fresh PPS alignment. Power off starts a new boot on wake. **With autosave
+disabled, use SAVE TRACKING before POWER OFF to keep unsaved points.**
+With autosave enabled, power off attempts a final save and cancels shutdown
+on failure.
 
 Visit `/` for the UTC clock. The linked pages use the same layouts as the
 OLED, including fixed digit positions, the centered date and sync status.
@@ -198,8 +228,20 @@ The snapshot holds 80 satellite IDs and 12 other sentences. GSA and GSV
 are merged directly without using sentence slots. Check `truncated` for overflow.
 
 NAV TRACK displays the six latest waypoints, newest first. The first valid
-dated fix starts a RAM track of up to 256 waypoints at 60-second intervals.
-Download `/nav_track.csv` before restarting. Sun/Moon angles and UTC events
+dated fix starts a 1,440-point RAM ring (24 hours at one point per minute).
+Oldest points are overwritten when full. Use SAVE TRACKING or an autosave
+interval comfortably below 24 hours to keep longer tracks. The file is
+appended in place. A 31-day example with 44,640 points uses about 2 MiB.
+The filesystem does not rotate or overwrite old files when full.
+
+GET `/nav_track.csv` or `/track.csv` streams the saved file followed by the
+unsaved RAM points, with one CSV header. `/nav_track.json` reports the RAM
+count, unsaved count and mount status. HTTP DELETE `/nav_track.csv` deletes
+both the file and RAM history. Recording resumes on the next dated fix.
+There is no HTTP authentication. Anyone with network access can read or
+delete the track.
+
+Sun/Moon angles and UTC events
 use the last known position and the clock. Rise and set times use the
 upper limb with standard refraction. Angles refer to the geometric centre.
 Moon phase times use Meeus chapter 49 and an approximate TT to UTC offset
@@ -215,16 +257,36 @@ nc 192.168.1.107 2947
 python tests/device.py 192.168.1.107
 ```
 
-LoRa uses the V4.3 SX1262 and FEM at 868 MHz, SF7, BW125, CR 4/5.
-`/lora` shows the seven most recent printable messages. `/lora_stat` shows readiness, radio profile and the most recently selected transmit power
-(default 14 dBm). Link statistics and counters remain in the JSON.
-Each send accepts a nominal connector power of 4–28 dBm, with estimated
-mW shown alongside. The original V4.3 FEM gain model maps that value to
-SX1262 drive. Actual output depends on the hardware.
-`/lora_send` requires enabling TX under FARID in menuconfig and a connected
-antenna. This allows anyone with LAN access to submit plaintext messages.
-It uses address and network ID framing, without encryption or automatic beacons.
-Check local radio rules and manage airtime before enabling transmission.
+## LoRa and autosave options
+
+These optional rows in `example.csv` are written to `farid_cfg` by `configure.py`.
+Old CSVs and NVS partitions use the listed defaults. The provisioner maps
+`tracking_autosave` to `track_autosave` to fit the NVS key limit.
+
+| Key | Values | Default |
+| --- | --- | --- |
+| beacon_interval | Seconds between automatic attempts, 0 disables | 0 |
+| lora_channel | 0–80, frequency in MHz equals 850 plus channel | 18 |
+| lora_bw | 0, 1, 2 for 125, 250, 500 kHz | 0 |
+| lora_sf | 7–12 | 7 |
+| lora_cr | 1–4 for 4/5 through 4/8 | 1 |
+| lora_pwr | Nominal connector power, 10–22 dBm | 22 |
+| lora_netid | 0–255 | 0 |
+| lora_addr | 0–65535 | 0 |
+| tracking_autosave | Seconds between saves, 0 disables | 0 |
+
+Connect an antenna before sending. Verify local frequency, power and airtime
+limits for the selected profile. The FEM power model is an estimate.
+Both the button and periodic beacons use the configured address, network ID
+and power. They broadcast plaintext coordinates with six decimal places and
+UTC microseconds, e.g. `§2026-12-22T00:39:06.123456Z 12.500000N 45.250000E`.
+The UTF-8 payload uses the existing address/network header and CRLF terminator.
+Attempts without a recent fix and dated clock, or during transmission, are skipped.
+
+`/lora` shows recent messages. `/lora_stat` shows the radio profile and counters.
+The optional `CONFIG_FARID_LORA_TX` gate applies only to the HTTP form
+`/lora_send`. Enabling it lets anyone on the LAN submit plaintext messages.
+The form starts with the CSV values and retains its previous per-send overrides.
 
 ## Check the time service
 

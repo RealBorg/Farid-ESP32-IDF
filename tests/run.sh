@@ -8,6 +8,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
 "$tmp/test"
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain tests/controls.c -lm -o "$tmp/controls"
 "$tmp/controls"
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain -D_POSIX_C_SOURCE=200809L tests/actions.c main/track_file.c -lm -o "$tmp/actions"
+"$tmp/actions" "$tmp/nav_track.csv"
 if [ -n "${IDF_PATH:-}" ]; then
     json="$IDF_PATH/components/json/cJSON"
     cc -std=c11 -O2 -Wall -Wextra -Werror -Imain -I"$json" \

@@ -79,8 +79,7 @@ cJSON *page_data(int page, daily_t cache[2])
         if (page == DETAIL) {
             NUM("baud", m.baud);
             cJSON_AddBoolToObject(o, "nmea", activity.nmea && now - activity.nmea <= 2 * SECOND);
-            cJSON_AddBoolToObject(o, "sat",
-                                  activity.signal && now - activity.signal <= 2 * SECOND);
+            cJSON_AddBoolToObject(o, "sat", activity.signal && now - activity.signal <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "fix", activity.fix && now - activity.fix <= 2 * SECOND);
             cJSON_AddBoolToObject(o, "pps", m.source == PPS && fresh(m, now));
             cJSON_AddBoolToObject(o, "ntp", atomic_load(&station) != 0);
@@ -260,7 +259,8 @@ static esp_err_t get(httpd_req_t *req)
     memcpy(path, req->uri + 1, len);
     path[len] = 0;
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    if (!strcmp(path, "nav_track.csv") || !strcmp(path, "nav_track.cvs"))
+    if (!strcmp(path, "nav_track.csv") || !strcmp(path, "nav_track.cvs") ||
+        !strcmp(path, "track.csv"))
         return track_csv(req);
     bool json = len > 5 && !strcmp(path + len - 5, ".json");
     if (json)
@@ -312,7 +312,7 @@ static esp_err_t get(httpd_req_t *req)
         "pre strong{display:block;font:normal 1.8em/1.7 monospace;text-align:center}"
         "canvas{width:100%;image-rendering:pixelated;vertical-align:top}input,button{padding:.6em;"
         "margin:.4em}</style></head><body><nav>");
-    char line[320];
+    char line[512];
     for (int i = 0; i < PAGES; i++) {
         snprintf(line, sizeof line, "<a href='/%s'%s>%s</a>", paths[i],
                  !form && i == page ? " aria-current=page" : "", titles[i]);
@@ -320,21 +320,28 @@ static esp_err_t get(httpd_req_t *req)
     }
     CHUNK("<a href=/lora_send>Send LoRa</a></nav>");
     if (form) {
-        CHUNK("<h1>Send LoRa</h1><p>868 MHz · unencrypted · attach antenna before sending</p><form "
-              "id=f>");
+        snprintf(
+            line, sizeof line,
+            "<h1>Send LoRa</h1><p>%d MHz · unencrypted · attach antenna before sending</p><form "
+            "id=f>",
+            850 + settings.lora_channel);
+        CHUNK(line);
 #ifndef CONFIG_FARID_LORA_TX
         CHUNK("<p>Transmission disabled. Enable LoRa sends under FARID in menuconfig.</p><fieldset "
               "disabled>");
 #else
         CHUNK("<fieldset>");
 #endif
-        CHUNK("<label>Address<input type=number min=0 max=65535 value=0 id=a "
-              "required></label><label>Net "
-              "ID<input type=number min=0 max=255 value=0 id=n required></label><br>"
-              "<label>TX power (dBm) <input type=number min=4 max=28 value=14 id=p "
-              "required></label> <output id=w></output><br>"
-              "Message<input id=m required maxlength=249 pattern='[ "
-              "-~]+'><button>Send</button></fieldset></form><output id=result></output>");
+        snprintf(line, sizeof line,
+                 "<label>Address<input type=number min=0 max=65535 value=%d id=a "
+                 "required></label><label>Net "
+                 "ID<input type=number min=0 max=255 value=%d id=n required></label><br>"
+                 "<label>TX power (dBm) <input type=number min=4 max=28 value=%d id=p "
+                 "required></label> <output id=w></output><br>"
+                 "Message<input id=m required maxlength=249 pattern='[ "
+                 "-~]+'><button>Send</button></fieldset></form><output id=result></output>",
+                 settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+        CHUNK(line);
 #ifdef CONFIG_FARID_LORA_TX
         CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "
               "nominal';p.oninput();f.onsubmit=async "
@@ -363,7 +370,8 @@ static esp_err_t get(httpd_req_t *req)
             "const [status,...data]=(await r.text()).split('\\n');badge.textContent=status;"
             "c.hidden=!r.headers.has('X-Clock');rows.hidden=!c.hidden;"
             "if(r.headers.has('X-Vector')){const xyz=document.createElement('strong');"
-            "xyz.style.font='1.45em/2 monospace';xyz.textContent=[data[0],data[2],data[4]].join('\\n');"
+            "xyz.style.font='1.45em/2 "
+            "monospace';xyz.textContent=[data[0],data[2],data[4]].join('\\n');"
             "rows.replaceChildren(xyz,data[6])}else "
             "if(r.headers.has('X-Position')){const "
             "big=document.createElement('strong');big.textContent=data[0]+'\\n'+data[1];rows."
@@ -387,6 +395,8 @@ void pages_register(httpd_handle_t http)
     httpd_uri_t post = {.uri = "/lora_send", .method = HTTP_POST, .handler = send_message};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &post));
 #endif
+    httpd_uri_t clear = {.uri = "/nav_track.csv", .method = HTTP_DELETE, .handler = track_delete};
+    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &clear));
     httpd_uri_t all = {.uri = "/*", .method = HTTP_GET, .handler = get};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &all));
 }

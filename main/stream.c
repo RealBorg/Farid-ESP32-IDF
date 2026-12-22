@@ -16,14 +16,6 @@ typedef struct {
     int64_t tick;
     char line[251];
 } record_t;
-typedef struct {
-    int64_t sec;
-    double lat, lon, alt;
-} point_t;
-#define TRACK_SIZE 256
-#define TRACK_INTERVAL 60
-static point_t track[TRACK_SIZE];
-static unsigned points;
 static block_t latest;
 static position_t last_fix;
 static SemaphoreHandle_t lock;
@@ -56,12 +48,9 @@ void publish_block(const block_t *b)
     latest = *b;
     if (nav.quality)
         last_fix = nav;
-    if (nav.quality && m.source >= FIX && m.tick == nav.tick) {
-        int64_t sec = m.utc / SECOND;
-        if (!points || sec - track[(points - 1) % TRACK_SIZE].sec >= TRACK_INTERVAL)
-            track[points++ % TRACK_SIZE] = (point_t){sec, nav.lat, nav.lon, nav.alt};
-    }
     xSemaphoreGive(lock);
+    if (nav.quality && m.source >= FIX && m.tick == nav.tick)
+        track_record(nav, m.utc / SECOND);
 }
 
 static void disconnect_peer(int *fd)
@@ -118,8 +107,7 @@ void stream_init(void)
 {
     lock = xSemaphoreCreateMutex();
     queue = xQueueCreate(32, sizeof(record_t));
-    ESP_ERROR_CHECK(lock && queue &&
-                            xTaskCreate(worker, "nmea_tcp", 5120, NULL, 5, NULL) == pdPASS
+    ESP_ERROR_CHECK(lock && queue && xTaskCreate(worker, "nmea_tcp", 5120, NULL, 5, NULL) == pdPASS
                         ? ESP_OK
                         : ESP_ERR_NO_MEM);
 }
@@ -136,7 +124,8 @@ void navigation(int page, cJSON *o, position_t *pos)
     bool live = nav.quality && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
-    double vertical = live && latest.GNGSA.fix == 3 && latest.GNGSA.vdop > 0 ? latest.GNGSA.vdop : NAN;
+    double vertical =
+        live && latest.GNGSA.fix == 3 && latest.GNGSA.vdop > 0 ? latest.GNGSA.vdop : NAN;
     // GNSS is HTTP-only. Serialize the copy after releasing the receiver lock.
     static block_t http_block;
     if (page == GNSS)
@@ -144,8 +133,7 @@ void navigation(int page, cJSON *o, position_t *pos)
     satellite_t sky[80];
     unsigned count = now - latest.end <= 3 * SECOND ? latest.count : 0;
     memcpy(sky, latest.GNGSV, count * sizeof *sky);
-    if (page != TRACK)
-        xSemaphoreGive(lock);
+    xSemaphoreGive(lock);
     cJSON *rows = page == SKY ? cJSON_AddArrayToObject(o, "satellites") : NULL;
     for (unsigned i = 0; i < count; i++) {
         satellite_t s = sky[i];
@@ -161,24 +149,8 @@ void navigation(int page, cJSON *o, position_t *pos)
         cJSON_AddBoolToObject(row, "used", s.used);
         cJSON_AddItemToArray(rows, row);
     }
-    if (page == TRACK) {
-        cJSON_AddNumberToObject(o, "points", points < TRACK_SIZE ? points : TRACK_SIZE);
-        cJSON_AddNumberToObject(o, "interval_s", TRACK_INTERVAL);
-        if (points)
-            cJSON_AddNumberToObject(o, "last_utc", track[(points - 1) % TRACK_SIZE].sec);
-        cJSON *recent = cJSON_AddArrayToObject(o, "recent");
-        for (unsigned i = 0; i < 6 && i < points; i++) {
-            point_t pt = track[(points - 1 - i) % TRACK_SIZE];
-            cJSON *row = cJSON_CreateObject();
-            cJSON_AddNumberToObject(row, "utc", pt.sec);
-            cJSON_AddNumberToObject(row, "latitude", pt.lat);
-            cJSON_AddNumberToObject(row, "longitude", pt.lon);
-            cJSON_AddNumberToObject(row, "altitude_m", pt.alt);
-            cJSON_AddItemToArray(recent, row);
-        }
-    }
     if (page == TRACK)
-        xSemaphoreGive(lock);
+        track_status(o);
     if (page == GNSS)
         block_json(&http_block, o);
     if ((page >= NAV && page <= TRACK) || page == GNSS) {
@@ -208,25 +180,6 @@ void navigation(int page, cJSON *o, position_t *pos)
         cJSON_AddNumberToObject(o, "tcp_clients", atomic_load(&connected));
     }
 }
-esp_err_t track_csv(httpd_req_t *req)
-{
-    static point_t copy[TRACK_SIZE]; // Only the HTTP task uses this buffer.
-    xSemaphoreTake(lock, portMAX_DELAY);
-    unsigned n = points < TRACK_SIZE ? points : TRACK_SIZE;
-    for (unsigned i = 0; i < n; i++)
-        copy[i] = track[(points - n + i) % TRACK_SIZE];
-    xSemaphoreGive(lock);
-    httpd_resp_set_type(req, "text/csv");
-    esp_err_t err = httpd_resp_sendstr_chunk(req, "unix,latitude,longitude,altitude_m\r\n");
-    for (unsigned i = 0; i < n && !err; i++) {
-        char line[100];
-        snprintf(line, sizeof line, "%lld,%.7f,%.7f,%.2f\r\n", (long long)copy[i].sec, copy[i].lat,
-                 copy[i].lon, copy[i].alt);
-        err = httpd_resp_sendstr_chunk(req, line);
-    }
-    return err ? err : httpd_resp_send_chunk(req, NULL, 0);
-}
-
 bool current_position(position_t *out)
 {
     xSemaphoreTake(lock, portMAX_DELAY);

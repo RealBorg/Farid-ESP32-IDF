@@ -9,7 +9,12 @@
 #else
 #define DEFAULT_PPS 0
 #endif
-settings_t settings = {.baud = 115200, .pps = DEFAULT_PPS};
+settings_t settings = {.baud = 115200,
+                       .pps = DEFAULT_PPS,
+                       .lora_channel = 18,
+                       .lora_sf = 7,
+                       .lora_cr = 1,
+                       .lora_pwr = 22};
 
 static bool read_home(nvs_handle_t h, settings_t *s)
 {
@@ -55,6 +60,26 @@ static bool read_config(nvs_handle_t h, settings_t *s)
         nvs_get_i32(h, "calibration_us", &s->calibration) || s->calibration < -250000 ||
         s->calibration > 250000)
         return false;
+    // Older partitions omit these keys. Preserve defaults in that case.
+#define OPTIONAL(type, name, field)                                                                \
+    do {                                                                                           \
+        esp_err_t err = nvs_get_##type(h, name, &s->field);                                        \
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)                                         \
+            return false;                                                                          \
+    } while (0)
+    OPTIONAL(u32, "beacon_interval", beacon_interval);
+    OPTIONAL(u32, "track_autosave", tracking_autosave);
+    OPTIONAL(u8, "lora_channel", lora_channel);
+    OPTIONAL(u8, "lora_bw", lora_bw);
+    OPTIONAL(u8, "lora_sf", lora_sf);
+    OPTIONAL(u8, "lora_cr", lora_cr);
+    OPTIONAL(u8, "lora_pwr", lora_pwr);
+    OPTIONAL(u8, "lora_netid", lora_netid);
+    OPTIONAL(u16, "lora_addr", lora_addr);
+#undef OPTIONAL
+    if (s->lora_channel > 80 || s->lora_bw > 2 || s->lora_sf < 7 || s->lora_sf > 12 ||
+        s->lora_cr < 1 || s->lora_cr > 4 || s->lora_pwr < 10 || s->lora_pwr > 22)
+        return false;
     if (!read_home(h, s))
         note("Invalid HOME ignored");
     if (!ip[0])
@@ -68,7 +93,7 @@ static bool read_config(nvs_handle_t h, settings_t *s)
 
 void load_settings(void)
 {
-    settings_t s = {0};
+    settings_t s = settings;
     nvs_handle_t h;
     esp_err_t err = nvs_flash_init_partition("farid_cfg");
     if (!err)

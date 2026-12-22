@@ -11,3 +11,12 @@ pps,data,u8,1
 calibration_us,data,i32,0
 home_latitude,data,string,
 home_longitude,data,string,
+beacon_interval,data,u32,0
+lora_channel,data,u8,18
+lora_bw,data,u8,0
+lora_sf,data,u8,7
+lora_cr,data,u8,1
+lora_pwr,data,u8,22
+lora_netid,data,u8,0
+lora_addr,data,u16,0
+tracking_autosave,data,u32,0

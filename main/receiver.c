@@ -14,6 +14,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -39,6 +40,17 @@ static QueueHandle_t captures;
 static int64_t origin;
 static uint32_t per_us;
 static bool aligned;
+static mcpwm_cap_channel_handle_t channel;
+static atomic_bool paused, asleep;
+
+void receiver_pause(bool pause)
+{
+    paused = pause;
+    while (asleep != pause)
+        vTaskDelay(pdMS_TO_TICKS(20));
+}
+
+static void align_pps(void);
 static bool IRAM_ATTR capture(mcpwm_cap_channel_handle_t chan,
                               const mcpwm_capture_event_data_t *event, void *arg)
 {
@@ -59,13 +71,17 @@ static void start_pps(void)
     ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(timer, &hz));
     ESP_ERROR_CHECK(hz && hz % 1000000 == 0 ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
     per_us = hz / 1000000;
-    mcpwm_cap_channel_handle_t channel;
     mcpwm_capture_channel_config_t input = {.gpio_num = 41, .prescale = 1, .flags.pos_edge = true};
     ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &channel));
     mcpwm_capture_event_callbacks_t callbacks = {.on_cap = capture};
     ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, NULL));
     ESP_ERROR_CHECK(mcpwm_capture_timer_enable(timer));
     ESP_ERROR_CHECK(mcpwm_capture_timer_start(timer));
+    align_pps();
+}
+static void align_pps(void)
+{
+    xQueueReset(captures);
     ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
     // Align capture time without disturbing the live receiver. Both clocks
     // run from the board crystal. Keep power management/light sleep disabled.
@@ -169,6 +185,39 @@ static void uart_task(void *arg)
     tune(settings.baud);
     int64_t deadline = esp_timer_get_time() + 3500000;
     for (;;) {
+        if (paused) {
+            gpio_set_level(40, 0);
+            if (aligned)
+                ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
+            aligned = false;
+            used = 0;
+            memset(&pending, 0, sizeof pending);
+            // The capture counter and esp_timer need a new alignment after sleep.
+            int baud = receiver.baud;
+            uint32_t revision = receiver.map.revision;
+            double delay = receiver.delay;
+            double ppm = receiver.cal_tick ? receiver.pps.rate : receiver.initial_ppm;
+            memset(&receiver, 0, sizeof receiver);
+            receiver.map.revision = revision + 1;
+            receiver.map.baud = receiver.baud = baud;
+            receiver.bias = CONFIG_FARID_BIAS_MS * 1000;
+            receiver.calibration = settings.calibration;
+            receiver.initial_ppm = ppm;
+            receiver.delay = delay;
+            portENTER_CRITICAL(&guard);
+            published = receiver.map;
+            activity = (activity_t){0};
+            portEXIT_CRITICAL(&guard);
+            asleep = true;
+            while (paused)
+                vTaskDelay(pdMS_TO_TICKS(20));
+            uart_flush_input(UART_NUM_1);
+            if (settings.pps)
+                align_pps();
+            gpio_set_level(40, 1);
+            deadline = esp_timer_get_time() + 3500000;
+            asleep = false;
+        }
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(fd, &reads);

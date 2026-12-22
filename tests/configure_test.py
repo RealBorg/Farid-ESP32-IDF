@@ -37,4 +37,15 @@ for lat, lon, valid in (("48.2082", "16.3738", True), ("0", "0", True),
                         ("90.1", "0", False), ("0", "-181", False),
                         ("nan", "0", False), ("10", "inf", False)):
     check(old + f"home_latitude,data,string,{lat}\nhome_longitude,data,string,{lon}\n", valid)
+for key, encoding, default, low, high in [
+    ("lora_channel", "u8", 18, 0, 80), ("lora_bw", "u8", 0, 0, 2),
+    ("lora_sf", "u8", 7, 7, 12), ("lora_cr", "u8", 1, 1, 4),
+    ("lora_pwr", "u8", 22, 10, 22), ("lora_netid", "u8", 0, 0, 255),
+    ("lora_addr", "u16", 0, 0, 65535),
+    ("tracking_autosave", "u32", 0, 0, 4294967295),
+    ("beacon_interval", "u32", 0, 0, 4294967295),
+]:
+    prefix = f"{key},data,{encoding},"
+    for val in (low-1, low, high, high+1):
+        check(template.replace(prefix + str(default), prefix + str(val)), low <= val <= high)
 print("Provisioning tests passed")
