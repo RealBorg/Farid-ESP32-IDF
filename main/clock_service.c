@@ -328,4 +328,3 @@ void checkpoint_clocks(void)
         m = (mapping_t){0};
     save_clock(m, &snapshot);
 }
-
