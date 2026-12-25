@@ -41,6 +41,11 @@ void tracks_init(void)
         note("Tracks RAM only: mount failed");
 }
 
+bool tracks_mounted(void)
+{
+    return mounted;
+}
+
 void track_record(position_t nav, int64_t sec)
 {
     xSemaphoreTake(memory, portMAX_DELAY);

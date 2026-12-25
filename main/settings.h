@@ -26,5 +26,6 @@ void save_clock(mapping_t m);
 
 #define CONFIG_LIMIT 4096
 char *config_read(void);
-bool config_write(const char *data);
+// NULL on success, otherwise a static diagnostic safe for USB.
+const char *config_write(const char *data);
 char *clockstate_read(void);

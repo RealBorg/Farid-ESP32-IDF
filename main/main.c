@@ -109,12 +109,12 @@ char *download_clockstate(void)
     return data;
 }
 
-bool upload_config(const char *data)
+const char *upload_config(const char *data)
 {
     xSemaphoreTake(housekeeping, portMAX_DELAY);
-    bool ok = config_write(data);
+    const char *error = config_write(data);
     xSemaphoreGive(housekeeping);
-    return ok;
+    return error;
 }
 
 void reboot_request(void (*accepted)(void))

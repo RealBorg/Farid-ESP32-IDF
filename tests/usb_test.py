@@ -32,10 +32,12 @@ typedef struct { struct {int type; union {ip4_t ip4;} u_addr;} ip; } esp_netif_d
                     cjson / "cJSON.c", "-lz", "-lm", "-o", "device"], check=True)
 
 
-def cli(*args, ok=True):
+def cli(*args, ok=True, error=None):
     result = subprocess.run([root / "faridctl", "-p", os.ttyname(slave), *args],
                             capture_output=True, timeout=18)
     assert (result.returncode == 0) == ok, (args, result.stderr)
+    if error:
+        assert error in result.stderr, result.stderr
     return result.stdout
 
 
@@ -52,6 +54,28 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             assert cli("ls") == b"nav_track.csv\n"
             template = (root / "example.json").read_bytes()
+            for name in ("example.json", "example-v3.json"):
+                cli("check", root / name)
+            Path("unmounted").touch()
+            cli("cp", root / "example.json", ":config.json", ok=False, error=b"not mounted")
+            Path("unmounted").unlink()
+            Path("config.json").mkdir()
+            cli("cp", root / "example.json", ":config.json", ok=False, error=b"open failed")
+            Path("config.json").rmdir()
+            static = json.loads(template)
+            static["net"].update(ip="192.168.1.104", netmask="255.255.255.0")
+            Path("static.json").write_text(json.dumps(static))
+            cli("check", "static.json")
+            cli("cp", "static.json", ":config.json")
+            for bad_gateway in ("192.168.2.1", "192.168.1.104", "192.168.1.255", "invalid"):
+                static["net"]["gateway"] = bad_gateway
+                Path("static.json").write_text(json.dumps(static))
+                cli("check", "static.json", ok=False, error=b"gateway")
+                cli("cp", "static.json", ":config.json", ok=False, error=b"rejected by firmware")
+            assert json.loads(cli("cat", "config.json"))["net"]["gateway"] == ""
+            static["net"]["gateway"] = "192.168.1.1"
+            Path("static.json").write_text(json.dumps(static))
+            cli("check", "static.json")
             Path("local/config.json").write_bytes(template.ljust(4096))
             cli("cp", "local/config.json", ":")
             assert cli("cat", "config.json") == template.ljust(4096)
@@ -70,6 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         b"{}", b"{" * 300, valid.replace(b'"sf": 7', b'"sf": 13'),
                         valid.replace(b'"pps": 1', b'"pps": 1,"pps": 0')):
                 Path("bad.json").write_bytes(bad)
+                cli("check", "bad.json", ok=False)
                 cli("cp", "bad.json", ":config.json", ok=False)
             cli("cp", ":config.json", "local")
             assert Path("local/config.json").read_bytes() == valid

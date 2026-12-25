@@ -3,6 +3,7 @@
 #include "cJSON.h"
 #include "lwip/inet.h"
 #include <fcntl.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,13 +82,16 @@ static bool network(cJSON *net, settings_t *s)
     s->dns.ip.type = ESP_IPADDR_TYPE_V4;
     if (esp_netif_str_to_ip4(ip, &s->address.ip) ||
         esp_netif_str_to_ip4(mask, &s->address.netmask) ||
-        esp_netif_str_to_ip4(gateway, &s->address.gw) ||
+        (*gateway && esp_netif_str_to_ip4(gateway, &s->address.gw)) ||
         (*dns && esp_netif_str_to_ip4(dns, &s->dns.ip.u_addr.ip4)))
         return false;
     uint32_t a = ntohl(s->address.ip.addr), g = ntohl(s->address.gw.addr),
              m = ntohl(s->address.netmask.addr);
-    return m && !(~m & (~m + 1)) && a != g && (a & m) == (g & m) && (a & ~m) && (g & ~m) &&
-           (a & ~m) != ~m && (g & ~m) != ~m && (a >> 28) != 14 && (g >> 28) != 14;
+    if (!m || (~m & (~m + 1)) || !(a & ~m) || (a & ~m) == ~m || (a >> 28) == 14)
+        return false;
+    // A blank gateway leaves the default route unset for LAN-only stations.
+    return !*gateway || (a != g && (a & m) == (g & m) && (g & ~m) &&
+                         (g & ~m) != ~m && (g >> 28) != 14);
 }
 
 static bool integer(cJSON *v, double lo, double hi)
@@ -197,16 +201,22 @@ char *clockstate_read(void)
 }
 
 // The complete document is already in RAM. A short write is a failed save.
-static bool write_json(const char *path, const char *data)
+static const char *write_json(const char *path, const char *data)
 {
     size_t n = strlen(data);
     if (!n || n > CONFIG_LIMIT)
-        return false;
+        return "invalid JSON file size";
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0)
-        return false;
+        return errno == ENOSPC ? "LittleFS full" : "LittleFS open failed";
     ssize_t written = write(fd, data, n);
-    return close(fd) == 0 && written == (ssize_t)n;
+    int err = written < 0 ? errno : 0;
+    int rc = close(fd);
+    if (err == ENOSPC || (rc < 0 && errno == ENOSPC))
+        return "LittleFS full";
+    if (written != (ssize_t)n)
+        return "LittleFS incomplete write";
+    return rc == 0 ? NULL : "LittleFS close failed";
 }
 
 // Bound nesting before passing external input to the recursive cJSON parser.
@@ -229,18 +239,18 @@ static cJSON *parse(const char *data)
     return cJSON_ParseWithOpts(data, NULL, true);
 }
 
-bool config_write(const char *data)
+const char *config_write(const char *data)
 {
     settings_t s;
     cJSON *root = parse(data);
     bool valid = decode(root, &s);
     cJSON_Delete(root);
     if (!valid)
-        return false;
+        return "config.json rejected by firmware; run faridctl check config.json";
     char *old = config_read();
     bool same = old && !strcmp(old, data);
     free(old);
-    return same || write_json(CONFIG_PATH, data);
+    return same ? NULL : write_json(CONFIG_PATH, data);
 }
 
 void load_settings(void)
@@ -282,7 +292,7 @@ void save_clock(mapping_t m)
     int n = snprintf(
         out, sizeof out, "{\"baud\":%lu,\"checkpoints\":%lu,\"delay_us\":%ld,\"ppb\":%ld}\n",
         (unsigned long)c.baud, (unsigned long)c.checkpoints, (long)c.delay, (long)c.ppb);
-    if (n > 0 && (size_t)n < sizeof out && write_json(CLOCK_PATH, out))
+    if (n > 0 && (size_t)n < sizeof out && !write_json(CLOCK_PATH, out))
         saved = c;
     else
         ESP_LOGW("state", "Checkpoint failed");

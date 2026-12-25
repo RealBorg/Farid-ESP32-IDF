@@ -72,10 +72,12 @@ def validate(path):
         address = ipaddress.IPv4Address(values["ip"])
         mask = ipaddress.IPv4Address(values["netmask"])
         net = ipaddress.IPv4Network((address, str(mask)), strict=False)
-        gateway = ipaddress.IPv4Address(values["gateway"])
+        gateway = ipaddress.IPv4Address(values["gateway"]) if values["gateway"] else None
         if mask != net.netmask or not net.prefixlen or address == gateway:
             raise ValueError("invalid netmask or gateway")
         for host in (address, gateway):
+            if host is None:
+                continue
             if host not in net or host in (net.network_address, net.broadcast_address) or host.is_multicast:
                 raise ValueError("IP and gateway must be usable addresses on the same subnet")
         if values["dns"]:

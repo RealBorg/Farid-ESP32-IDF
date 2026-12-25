@@ -42,7 +42,7 @@ cp example-v3.json config.json
 [example-v3.json](example-v3.json) enables passive radio synchronization and
 leaves Wi-Fi and scheduled transmissions off. For LAN access set SSID and PSK.
 Leave IP empty for DHCP or assign a unique IP such as 192.168.1.101 with the
-appropriate mask and gateway. To test IP fallback set `net.ntp_server` to an
+appropriate mask and optional gateway. To test IP fallback set `net.ntp_server` to an
 independent upstream. Avoid choosing a machine that follows this receiver.
 
 The V3 skips the GNSS UART and control pins, the GNSS TCP worker and the
@@ -96,6 +96,14 @@ idf.py -p /dev/ttyACM0 flash
 
 ## Device configuration and USB
 
+Run `./faridctl check config.json` locally before uploading. It checks the
+schema without opening a serial port or printing credentials. Static IP
+configuration requires a dotted IPv4 netmask. Leave the gateway blank for LAN-only
+access or supply a different host address on the same subnet for routing. With older firmware a failed upload returns a generic
+error. Check SYS LOG for `Tracks RAM only: mount failed` if validation
+passes. The virtual CSV entry in `faridctl ls` also exists in RAM-only
+mode. Back up existing files before considering any partition erasure.
+
 The firmware uses `config.json` on LittleFS. It no longer reads the former
 `farid_cfg` or `farid_state` partitions. Save pending track points before the
 upgrade. Have your original CSV or credentials ready. Provision each board
@@ -143,8 +151,8 @@ the command. Only one program should use the port at a time.
   interval is nonzero. Otherwise save manually first. Press the button to wake.
 - Include `net`, `gnss`, `lora` and `tracking`. Set `net.ssid` and `net.psk`
   for 2.4 GHz Wi-Fi. An empty SSID leaves Wi-Fi off. An empty `net.ip` uses
-  station DHCP. For a static address provide ip, netmask, gateway and
-  optionally dns. AP mode requires a static IP and WPA2 passphrase.
+  station DHCP. For a static address provide ip and netmask. Gateway and dns
+  are optional. AP mode requires a static IP and WPA2 passphrase.
 - Set `gnss.baud` to the first speed to probe (default 115200), `gnss.pps` to
   1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
   to the NMEA UTC estimate in addition to wire time and the fixed delay loaded at startup.

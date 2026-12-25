@@ -24,6 +24,7 @@ def check(data, valid):
 check(template, True)
 check(template.replace("115200", "9600"), True)
 check(static, True)
+check(static.replace("gateway,data,string,192.168.1.1", "gateway,data,string,"), True)
 check(static.replace("192.168.1.107", "192.168.2.106"), False)
 check(static.replace("115200", "0"), False)
 check(static.replace("u8,1", "u8,2"), False)

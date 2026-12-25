@@ -37,7 +37,7 @@ bool send_text(const char *text);
 void usb_start(void);
 void sleep_request(bool shutdown, void (*accepted)(void));
 void reboot_request(void (*accepted)(void));
-bool upload_config(const char *data);
+const char *upload_config(const char *data);
 char *download_clockstate(void);
 void remote_time(unsigned slot, mapping_t m);
 mapping_t clock_snapshot(clock_bank_t *copy, activity_t *activity);

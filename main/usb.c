@@ -167,7 +167,12 @@ static void usb_task(void *arg)
             ok = cfg && send_data(NULL, cfg, strlen(cfg));
             free(cfg);
         } else if (!strcmp(cmd, "upload")) {
-            ok = upload_config(data);
+            const char *err = tracks_mounted() ? upload_config(data) : "LittleFS not mounted (tracks)";
+            if (err) {
+                usb_reply("error", err, strlen(err));
+                continue;
+            }
+            ok = true;
         } else if (!strcmp(cmd, "track")) {
             ok = tracks_export(send_data, NULL);
         } else if (!strcmp(cmd, "clear")) {

@@ -60,7 +60,7 @@ char *download_clockstate(void)
     return clockstate_read();
 }
 
-bool upload_config(const char *data)
+const char *upload_config(const char *data)
 {
     return config_write(data);
 }
@@ -86,6 +86,10 @@ bool send_beacon(void)
 {
     return true;
 }
+bool tracks_mounted(void)
+{
+    return access("unmounted", F_OK) != 0;
+}
 bool tracks_clear(void)
 {
     return clear_track("nav_track.csv");
@@ -107,11 +111,11 @@ void reboot_request(void (*accepted)(void))
     assert(settings.home_set && settings.home_latitude == 48.2 && settings.home_longitude == -16.3);
     assert(settings.ntp_broadcast == 16 && settings.ntp_listen);
     assert(!strcmp(settings.ntp_server, "ntp.example.org"));
-    assert(writes == 2);
+    assert(writes == 3);
     mapping_t m = {.baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123};
     save_clock(m);
     save_clock(m);
-    assert(writes == 3);
+    assert(writes == 4);
     load_settings();
     receiver_t r = {.baud = 115200};
     restore_clock(&r);
