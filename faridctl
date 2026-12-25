@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Control FARID via USB Serial/JTAG. Close idf.py monitor before use."""
 import argparse
+import errno
 import io
 import ipaddress
 import json
@@ -65,13 +66,36 @@ def run(args, command, data=b"", output=None):
     port = serial.Serial(port=None, baudrate=115200, timeout=.2, write_timeout=5,
                        exclusive=True)
     try:
-        port.dtr = port.rts = False
+        # Linux normally asserts DTR and RTS together at open. PySerial sets
+        # DTR first, so clearing both separately creates RTS=1,DTR=0, which
+        # resets the ESP32-S3 native USB Serial/JTAG controller.
+        port.dtr = port.rts = os.name == "posix"
         port.port = args.port
         port.open()
+        if os.name == "posix":
+            idle_serial_lines(port)
         port.reset_input_buffer()
         exchange(port, command, data, output or sys.stdout.buffer)
     finally:
         port.close()
+
+
+def idle_serial_lines(port):
+    """Clear both modem control lines together, and keep them idle on close."""
+    import fcntl
+    import termios
+
+    fd = port.fileno()
+    attrs = termios.tcgetattr(fd)
+    attrs[2] &= ~termios.HUPCL
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    try:
+        fcntl.ioctl(fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+    except OSError as exc:
+        # Pseudo-terminals lack modem lines; on actual hardware other I/O
+        # errors must be reported rather than silently ignored.
+        if exc.errno not in (errno.ENOTTY, errno.EINVAL):
+            raise
 
 
 def gnss(args):

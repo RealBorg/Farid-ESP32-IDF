@@ -1,14 +1,39 @@
 """Run faridctl and the C responder together on a POSIX pseudo-terminal."""
+import io
 import json
 import os
 from pathlib import Path
 import pty
+import runpy
+import struct
 import subprocess
 import tempfile
+import termios
 import tty
+from unittest.mock import patch
+from types import SimpleNamespace
 
 root = Path(__file__).resolve().parents[1]
 cjson = Path(os.environ["IDF_PATH"]).resolve() / "components/json/cJSON"
+
+
+def serial_lines():
+    # A PTY cannot emulate the ESP32-S3 reset circuitry. Check that the
+    # control-line transition is one ioctl clearing the two bits together.
+    ctl = runpy.run_path(str(root / "faridctl"))
+    with patch("fcntl.ioctl") as ioctl, patch("termios.tcgetattr", return_value=[0, 0, termios.HUPCL]), \
+            patch("termios.tcsetattr") as setattr, patch("serial.Serial") as serial:
+        port = serial.return_value
+        port.fileno.return_value = 10
+        def opened():
+            assert port.dtr is True and port.rts is True
+        port.open.side_effect = opened
+        with patch.dict(ctl["run"].__globals__, {"exchange": lambda *args: None}):
+            ctl["run"](SimpleNamespace(port="test"), "ls", output=io.BytesIO())
+        port.open.assert_called_once()
+        port.close.assert_called_once()
+        ioctl.assert_called_once_with(10, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR | termios.TIOCM_RTS))
+        setattr.assert_called_once_with(10, termios.TCSANOW, [0, 0, 0])
 
 
 def build():
@@ -41,6 +66,7 @@ def cli(*args, ok=True, error=None):
     return result.stdout
 
 
+serial_lines()
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     build()
@@ -53,6 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with subprocess.Popen(["./device"], stdin=master, stdout=master) as device:
         try:
             assert cli("ls") == b"nav_track.csv\n"
+            assert not termios.tcgetattr(slave)[2] & termios.HUPCL
             template = (root / "example.json").read_bytes()
             for name in ("example.json", "example-v3.json"):
                 cli("check", root / name)
@@ -60,7 +87,8 @@ with tempfile.TemporaryDirectory() as tmp:
             cli("cp", root / "example.json", ":config.json", ok=False, error=b"not mounted")
             Path("unmounted").unlink()
             Path("config.json").mkdir()
-            cli("cp", root / "example.json", ":config.json", ok=False, error=b"open failed")
+            cli("cp", root / "example.json", ":config.json", ok=False, error=b"checkpoint failed")
+            assert not Path("config.json.tmp").exists()
             Path("config.json").rmdir()
             static = json.loads(template)
             static["net"].update(ip="192.168.1.104", netmask="255.255.255.0")

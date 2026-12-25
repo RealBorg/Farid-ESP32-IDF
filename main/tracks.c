@@ -1,8 +1,8 @@
 #include "farid.h"
 #include "pages.h"
 #include "esp_littlefs.h"
-#include "first_mount.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
@@ -56,14 +56,15 @@ void tracks_init(void)
     ram.data = ring;
     copy = ring + CAPACITY;
     esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks"};
-    mounted = esp_vfs_littlefs_register(&cfg) == ESP_OK;
-    if (!mounted && can_initialize(esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                                            ESP_PARTITION_SUBTYPE_ANY, "tracks"))) {
-        cfg.format_if_mount_failed = true;
-        mounted = esp_vfs_littlefs_register(&cfg) == ESP_OK;
+    // Only the explicit full-flash operation initializes the filesystem. Never
+    // destroy potentially recoverable data on boot or after an app-only update.
+    esp_err_t err = esp_vfs_littlefs_register(&cfg);
+    mounted = err == ESP_OK;
+    if (!mounted) {
+        ESP_LOGE("tracks", "LittleFS mount failed: %s; full flash initializes tracks (erases data)",
+                 esp_err_to_name(err));
+        note("Tracks RAM only: mount failed (%s)", esp_err_to_name(err));
     }
-    if (!mounted)
-        note("Tracks RAM only: mount failed");
 }
 
 bool tracks_mounted(void)

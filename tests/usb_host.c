@@ -112,7 +112,9 @@ void reboot_request(void (*accepted)(void))
     assert(settings.lora_rx && !settings.lora_tx);
     assert(settings.ntp_broadcast == 16 && settings.ntp_listen);
     assert(!strcmp(settings.ntp_server, "ntp.example.org"));
-    assert(writes == 3);
+    // Three successful config replacements and one temporary write whose
+    // rename failed (destination was a directory).
+    assert(writes == 4);
     mapping_t m = {.baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123};
     calibration_t offsets;
     restore_offsets(&offsets);
@@ -121,7 +123,7 @@ void reboot_request(void (*accepted)(void))
     offsets.entries[RADIO_SLOT] = (offset_t){.ns = 751, .peer = 42, .valid = true};
     save_clock(m, &offsets);
     save_clock(m, &offsets);
-    assert(writes == 4);
+    assert(writes == 5);
     load_settings();
     receiver_t r = {.baud = 115200};
     restore_clock(&r);
