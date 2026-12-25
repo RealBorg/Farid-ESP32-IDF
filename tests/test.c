@@ -265,6 +265,50 @@ static void edge_timing(void)
     assert(abs(a.pulse_map.ppb - 7000) < 2 && b.pulse_map.uncertainty > a.pulse_map.uncertainty);
 }
 
+static void leap_and_standby(void)
+{
+    receiver_t r = {.baud = 115200, .bias = 45000, .capture_quantum_ns = 13};
+    // A positive leap uses 23:59:60, followed by a repeated Unix second.
+    const char *labels[] = {"235956", "235957", "235958", "235959", "235960",
+                            "000000", "000001", "000002", "000003"};
+    for (unsigned i = 0; i < sizeof labels / sizeof *labels; i++) {
+        int64_t edge = (i + 1) * SECOND;
+        pulse_ns(&r, edge * 1000 - 7250 * i);
+        char line[128];
+        snprintf(line, sizeof line, "GNGGA,%s.000,4800,N,01600,E,1,08,1.0,12,M,,M,,", labels[i]);
+        assert(feed(&r, line, edge + 80000));
+        assert(feed(&r, "GNGSA,A,3,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", edge + 85000));
+        snprintf(line, sizeof line, "GNZDA,%s,%s", labels[i], i < 5 ? "30,06,2024" : "01,07,2024");
+        assert(feed(&r, line, edge + 100000));
+        if (i == 4)
+            assert(fresh(r.pulse_map, edge + 100000) && r.pulse_map.leap == 1);
+        if (i == 5 || i == 6)
+            assert(!fresh(r.pulse_map, edge + 100000) && r.pulse_map.pps_invalid);
+        if (i >= 7)
+            assert(fresh(r.pulse_map, edge + 100000) && r.pulse_map.leap == 0);
+    }
+    assert(r.pulse_map.pairs == 3 && r.pulse_map.revision == 2);
+    assert(r.pulse_map.pps_tick == 9 * SECOND - 58);
+    assert(r.paired_ns == 9 * SECOND * 1000 - 58000);
+    mapping_t m = r.pulse_map;
+    int64_t before = 10 * SECOND, after = before + 3600 * SECOND;
+    mapping_t coast = standby_clock(m, before, after, 10000);
+    assert(coast.source == PPS && coast.holdover && !fresh(coast, after));
+    assert(utc_ns_at(&coast, after) == utc_ns_at(&m, before) + (after - before) * 1000);
+    assert(coast.ppb == m.ppb && coast.rate_var == m.rate_var && coast.uncertainty >= 36000000);
+    assert(!standby_clock((mapping_t){0}, before, after, 10000).source);
+    // A phase reset must not relearn oscillator rate from scratch.
+    receiver_t serial = {.bias = 45000};
+    for (int i = 1; i <= 3600; i++)
+        discipline(&serial, 1700000000LL * SECOND + i * (SECOND + 12), i * SECOND, SIGNAL);
+    double rate = serial.serial[SIGNAL - COARSE].fit.rate;
+    double var = serial.serial[SIGNAL - COARSE].fit.yy;
+    discipline(&serial, 1700000000LL * SECOND + 3601 * (SECOND + 12) - SECOND,
+               3601 * SECOND, SIGNAL);
+    assert(serial.serial[SIGNAL - COARSE].fit.rate == rate &&
+           serial.serial[SIGNAL - COARSE].fit.yy == var);
+}
+
 static int64_t fake_timer(void)
 {
     static int64_t calls;
@@ -347,6 +391,7 @@ int main(void)
     independent();
     adaptive();
     edge_timing();
+    leap_and_standby();
     packets();
     puts("FARID timing tests passed");
 }

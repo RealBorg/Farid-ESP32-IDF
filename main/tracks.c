@@ -5,6 +5,8 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #define TRACK_PATH "/tracks/nav_track.csv"
@@ -16,18 +18,41 @@ static track_buffer_t ram;
 static point_t *copy;
 static SemaphoreHandle_t memory, file;
 static bool mounted;
+typedef struct { point_t point; int64_t tick; unsigned generation; } track_sample_t;
+static QueueHandle_t samples;
+static atomic_uint clear_generation;
+static atomic_uint dropped;
+
+// The UART owner queues at most one sample per minute. Slow exports and
+// large ring copies must never delay the next GNSS timestamp.
+static void drain_samples(void)
+{
+    track_sample_t sample;
+    while (xQueueReceive(samples, &sample, 0))
+        if (sample.generation == atomic_load(&clear_generation))
+            buffer_record(&ram, sample.point, sample.tick);
+}
+
+void tracks_poll(void)
+{
+    if (xSemaphoreTake(memory, 0)) {
+        drain_samples();
+        xSemaphoreGive(memory);
+    }
+}
 
 void tracks_init(void)
 {
     memory = xSemaphoreCreateMutex();
     file = xSemaphoreCreateMutex();
+    samples = xQueueCreate(16, sizeof(track_sample_t));
     point_t *ring = NULL;
 #ifdef CONFIG_SPIRAM
     ring = heap_caps_malloc(2 * CAPACITY * sizeof *ring, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #endif
     if (!ring)
         ring = malloc(2 * CAPACITY * sizeof *ring);
-    ESP_ERROR_CHECK(memory && file && ring ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(memory && file && samples && ring ? ESP_OK : ESP_ERR_NO_MEM);
     ram.data = ring;
     copy = ring + CAPACITY;
     esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks"};
@@ -48,20 +73,32 @@ bool tracks_mounted(void)
 
 void track_record(position_t nav, int64_t sec)
 {
-    xSemaphoreTake(memory, portMAX_DELAY);
-    buffer_record(&ram, (point_t){sec, nav.lat, nav.lon, nav.alt});
-    xSemaphoreGive(memory);
+    static int64_t next;
+    static unsigned generation;
+    unsigned current = atomic_load(&clear_generation);
+    if (generation != current) {
+        next = 0;
+        generation = current;
+    }
+    if (nav.tick < next)
+        return;
+    track_sample_t sample = {{sec, nav.lat, nav.lon, nav.alt}, nav.tick / SECOND, generation};
+    if (!xQueueSend(samples, &sample, 0))
+        atomic_fetch_add(&dropped, 1);
+    next = nav.tick + INTERVAL * SECOND;
 }
 
 void track_status(cJSON *o)
 {
     point_t recent[6];
     xSemaphoreTake(memory, portMAX_DELAY);
+    drain_samples();
     unsigned n = ram.count;
     for (unsigned i = 0; i < 6 && i < n; i++)
         recent[i] = ram.data[(ram.next - 1 - i) % CAPACITY];
     xSemaphoreGive(memory);
     cJSON_AddNumberToObject(o, "points", n);
+    cJSON_AddNumberToObject(o, "queue_drops", atomic_load(&dropped));
     cJSON_AddNumberToObject(o, "unsaved", n);
     cJSON_AddBoolToObject(o, "mounted", mounted);
     cJSON_AddNumberToObject(o, "interval_s", INTERVAL);
@@ -81,6 +118,7 @@ void track_status(cJSON *o)
 static unsigned pending_copy(unsigned *end)
 {
     xSemaphoreTake(memory, portMAX_DELAY);
+    drain_samples();
     if (end)
         *end = ram.next;
     unsigned n = buffer_copy(&ram, copy);
@@ -121,6 +159,8 @@ bool tracks_clear(void)
     bool ok = mounted && clear_track(TRACK_PATH);
     if (ok) {
         xSemaphoreTake(memory, portMAX_DELAY);
+        xQueueReset(samples);
+        atomic_fetch_add(&clear_generation, 1);
         ram = (track_buffer_t){.data = ram.data};
         xSemaphoreGive(memory);
     }

@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include <stdatomic.h>
+#include <math.h>
 #include <time.h>
 #include <string.h>
 #include <stdio.h>
@@ -192,7 +193,7 @@ cJSON *page_data(int page, daily_t cache[2])
                 strftime(clock, sizeof clock, "%H:%M:%S", &t);
                 STR("clock", clock);
             }
-        } else if (page != NAV_STAT && m.source)
+        } else if (page != NAV_STAT && m.source && isfinite(p.alt))
             coordinates(page, o, p, utc_at(m, now) / 1e6, cache);
     }
     return o;

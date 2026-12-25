@@ -19,6 +19,7 @@ typedef struct {
 static block_t latest;
 static nav_state_t public_nav;
 static position_t last_fix;
+static int64_t last_fix_epoch;
 static SemaphoreHandle_t lock;
 static QueueHandle_t queue;
 static atomic_bool enabled;
@@ -47,10 +48,12 @@ void publish_block(const block_t *b, int64_t epoch)
     xSemaphoreTake(lock, portMAX_DELAY);
     latest = *b;
     nav_update(&public_nav, b, epoch);
-    if (nav.quality)
-        last_fix = nav;
+    if (public_nav.fix >= 2 && b->position_valid) {
+        last_fix = public_nav.position;
+        last_fix_epoch = epoch;
+    }
     xSemaphoreGive(lock);
-    if (nav.quality && epoch)
+    if (nav.quality && isfinite(nav.alt) && b->GNGSA.fix >= 2 && epoch)
         track_record(nav, epoch);
 }
 
@@ -120,6 +123,10 @@ void stream_init(void)
     ESP_ERROR_CHECK(lock ? ESP_OK : ESP_ERR_NO_MEM);
     if (!BOARD_GNSS)
         return;
+    if (load_position(&last_fix, &last_fix_epoch)) {
+        public_nav.position = last_fix;
+        public_nav.epoch = last_fix_epoch;
+    }
     queue = xQueueCreate(32, sizeof(record_t));
     ESP_ERROR_CHECK(lock && queue && xTaskCreate(worker, "nmea_tcp", 5120, NULL, 5, NULL) == pdPASS
                         ? ESP_OK
@@ -135,8 +142,9 @@ void navigation(int page, cJSON *o, position_t *pos)
     int64_t now = esp_timer_get_time();
     xSemaphoreTake(lock, portMAX_DELAY);
     position_t nav = latest.nav;
-    bool live = nav.quality && now - nav.tick <= 3 * SECOND;
+    bool live = nav.quality && latest.GNGSA.fix >= 2 && nav.tick && now >= nav.tick && now - nav.tick <= 3 * SECOND;
     *pos = last_fix;
+    int64_t epoch = last_fix_epoch;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
     double vertical =
         live && latest.GNGSA.fix == 3 && latest.GNGSA.vdop > 0 ? latest.GNGSA.vdop : NAN;
@@ -168,8 +176,19 @@ void navigation(int page, cJSON *o, position_t *pos)
     if (page == GNSS)
         block_json(&http_block, o);
     if ((page >= NAV && page <= TRACK) || page == GNSS) {
-        if (pos->quality)
-            cJSON_AddNumberToObject(o, "position_age_s", (now - pos->tick) / SECOND);
+        if (pos->quality) {
+            if (pos->tick)
+                cJSON_AddNumberToObject(o, "position_age_s", (now - pos->tick) / SECOND);
+            else {
+                mapping_t m = snapshot();
+                int64_t utc = m.source ? utc_at(m, now) / SECOND : 0;
+                if (epoch && utc >= epoch)
+                    cJSON_AddNumberToObject(o, "position_age_s", utc - epoch);
+                else
+                    cJSON_AddNullToObject(o, "position_age_s");
+            }
+            cJSON_AddBoolToObject(o, "position_retained", !pos->tick);
+        }
         cJSON_AddBoolToObject(o, "live", live);
     }
     if (page != SKY && page != TRACK) {
@@ -198,6 +217,26 @@ bool current_position(position_t *out)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     *out = latest.nav;
+    bool valid = latest.position_valid && latest.GNGSA.fix >= 2;
     xSemaphoreGive(lock);
-    return out->quality && esp_timer_get_time() - out->tick <= 3 * SECOND;
+    return valid && out->quality && out->tick && esp_timer_get_time() - out->tick <= 3 * SECOND;
+}
+
+bool checkpoint_position(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    position_t p = last_fix;
+    int64_t epoch = last_fix_epoch;
+    xSemaphoreGive(lock);
+    return save_position(p, epoch);
+}
+
+// Standby keeps the last fix, but never resumes with a live navigation flag.
+void navigation_pause(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    memset(&latest, 0, sizeof latest);
+    public_nav.fix = 0;
+    public_nav.tick = 0;
+    xSemaphoreGive(lock);
 }

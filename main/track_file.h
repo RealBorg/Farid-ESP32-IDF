@@ -16,9 +16,10 @@ typedef bool (*csv_sink_t)(void *, const char *, size_t);
 typedef struct {
     point_t *data;
     unsigned next, count;
-    int64_t last_sec;
+    int64_t last_tick;
+    bool sampled;
 } track_buffer_t;
-void buffer_record(track_buffer_t *b, point_t p);
+void buffer_record(track_buffer_t *b, point_t p, int64_t tick);
 unsigned buffer_copy(const track_buffer_t *b, point_t *out);
 void buffer_saved(track_buffer_t *b, unsigned end);
 bool append_track(const char *path, const point_t *copy, unsigned n);

@@ -39,23 +39,23 @@ int main(int argc, char **argv)
     int64_t sec = 1700000000;
     for (unsigned day = 0; day < 31; day++) {
         for (unsigned i = 0; i < CAPACITY; i++, sec += INTERVAL)
-            buffer_record(&ram, (point_t){sec, -89.1234567, -179.1111111, 12345.6});
+            buffer_record(&ram, (point_t){sec, -89.1234567, -179.1111111, 12345.6}, sec);
         unsigned n = buffer_copy(&ram, copy);
         assert(n == 1440 && append_track(path, copy, n));
         buffer_saved(&ram, ram.next);
         assert(!ram.count && !buffer_copy(&ram, copy));
-        buffer_record(&ram, (point_t){sec - 1, 1, 2, 3});
+        buffer_record(&ram, (point_t){sec - 1, 1, 2, 3}, sec - 1);
         assert(!ram.count && append_track(path, copy, 0));
     }
     struct stat st;
     assert(stat(path, &st) == 0 && st.st_size < 12 * 1024 * 1024);
     printf("31 days of CSV: %ld bytes\n", (long)st.st_size);
-    buffer_record(&ram, (point_t){sec, 1, 2, 3});
+    buffer_record(&ram, (point_t){sec, 1, 2, 3}, sec);
     assert(buffer_copy(&ram, copy) == 1 && copy[0].sec == sec);
     assert(export_track(path, copy, 1, count_rows, NULL) && rows == 31 * CAPACITY + 2);
     assert(!append_track("/dev/null/invalid", copy, 1) && ram.count == 1);
     unsigned end = ram.next;
-    buffer_record(&ram, (point_t){sec + INTERVAL, 4, 5, 6});
+    buffer_record(&ram, (point_t){sec + INTERVAL, 4, 5, 6}, sec + INTERVAL);
     assert(append_track(path, copy, 1));
     buffer_saved(&ram, end);
     assert(buffer_copy(&ram, copy) == 1 && copy[0].sec == sec + INTERVAL);
@@ -65,7 +65,11 @@ int main(int argc, char **argv)
     rows = 0;
     assert(export_track(path, copy, 0, count_rows, NULL) && rows == 1);
     for (unsigned i = 2; i <= CAPACITY + 1; i++)
-        buffer_record(&ram, (point_t){sec + i * INTERVAL, 1, 2, 3});
+        buffer_record(&ram, (point_t){sec + i * INTERVAL, 1, 2, 3}, sec + i * INTERVAL);
     assert(buffer_copy(&ram, copy) == CAPACITY && copy[0].sec == sec + 2 * INTERVAL);
+    track_buffer_t stepped = {.data = ring};
+    buffer_record(&stepped, (point_t){10000, 1, 2, 3}, 100);
+    buffer_record(&stepped, (point_t){6401, 1, 2, 3}, 160);
+    assert(stepped.count == 2);
     puts("FARID actions and CSV tests passed");
 }

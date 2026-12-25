@@ -1,4 +1,5 @@
 #include "observations.h"
+#include "block.h"
 #include "pages.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -46,12 +47,15 @@ void sleep_request(bool shutdown, void (*accepted)(void))
         xSemaphoreGive(housekeeping);
         return;
     }
+    ip_client_reset();
     radio_pause(true);
+    if (shutdown)
+        checkpoint_clocks();
     receiver_pause(true);
     // Finish any concurrent track I/O before stopping the CPUs.
     tracks_quiesce();
-    if (shutdown && settings.tracking_autosave && !tracks_flush_locked()) {
-        note("Unable to save before power off");
+    if (shutdown && (!checkpoint_position() || !tracks_flush_locked())) {
+        note("Unable to save state before power off");
         tracks_resume();
         receiver_pause(false);
         radio_pause(false);
@@ -79,7 +83,10 @@ void sleep_request(bool shutdown, void (*accepted)(void))
     const gpio_num_t pins[] = {36, 37, 2, 5, 7, 34, 40, 42};
     for (unsigned i = 0; i < (BOARD_GNSS ? sizeof pins / sizeof *pins : 2); i++)
         gpio_hold_en(pins[i]);
+    int64_t before = esp_timer_get_time();
     esp_err_t err = esp_light_sleep_start();
+    int64_t after = esp_timer_get_time();
+    clock_resume_from_sleep(before, after);
     for (unsigned i = 0; i < (BOARD_GNSS ? sizeof pins / sizeof *pins : 2); i++)
         gpio_hold_dis(pins[i]);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
@@ -122,7 +129,8 @@ void reboot_request(void (*accepted)(void))
 {
     xSemaphoreTake(housekeeping, portMAX_DELAY);
     tracks_quiesce();
-    if (!settings.tracking_autosave || tracks_flush_locked()) {
+    checkpoint_clocks();
+    if (checkpoint_position() && (!settings.tracking_autosave || tracks_flush_locked())) {
         accepted();
         esp_restart();
     }
@@ -163,6 +171,7 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(500));
         xSemaphoreTake(housekeeping, portMAX_DELAY);
         clock_housekeeping();
+        tracks_poll();
         if (network)
             network_poll();
         int64_t now = esp_timer_get_time();
@@ -181,6 +190,8 @@ void app_main(void)
         }
         if (now >= save) {
             checkpoint_clocks();
+            if (!checkpoint_position())
+                note("Position checkpoint failed");
             save = now + 900 * SECOND;
         }
         xSemaphoreGive(housekeeping);

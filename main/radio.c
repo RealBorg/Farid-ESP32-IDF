@@ -79,12 +79,13 @@ static void receive_time(const uint8_t *frame, int64_t edge)
         record_edge(candidate.local, candidate.utc);
         ntp_samples++;
         remote_time(RADIO_SLOT + (slot - peers), candidate.map);
-    }
+    } else if (candidate.map.holdover)
+        remote_time(RADIO_SLOT + (slot - peers), candidate.map);
     if (candidate.previous_rx == edge)
         remember_radio_reference(RADIO_SLOT + (slot - peers), edge);
 }
 
-static bool scheduled(packet_t *p)
+static void resolve_rx_edges(void)
 {
     // Save local PPS interpolation before the four-entry anchor ring turns
     // over. The next frame carrying TxDone may arrive much later.
@@ -96,6 +97,10 @@ static bool scheduled(packet_t *p)
                 p->previous_pps_ns = pps_event_ns(p->previous_rx);
         }
     }
+}
+
+static bool scheduled(packet_t *p)
+{
     unsigned seconds = settings.ntp_broadcast;
     if (!settings.lora_tx || !seconds)
         return false;
@@ -108,7 +113,7 @@ static bool scheduled(packet_t *p)
             previous_edge = 0;
         }
     }
-    mapping_t m = broadcast_snapshot();
+    mapping_t m = snapshot();
     uint32_t ip = local_address();
     if (!ip || m.source == RADIO_TIME || !strcmp(ntp_reference(&m, now), "LCL")) {
         previous_tx = previous_edge = next_slot = 0;
@@ -142,7 +147,7 @@ static bool scheduled(packet_t *p)
 
 static void complete_time(int64_t edge)
 {
-    mapping_t m = broadcast_snapshot();
+    mapping_t m = snapshot();
     previous_edge = previous_tx = 0;
     if (!edge || !same_reference(m))
         return;
@@ -340,6 +345,7 @@ static void task(void *arg)
             asleep = false;
             continue;
         }
+        resolve_rx_edges();
         packet_t packet;
         if (!busy)
             timing_tx = scheduled(&packet);
@@ -373,7 +379,8 @@ void radio_start(void)
     }
     fem(7, 1);
     gpio_set_direction(13, GPIO_MODE_INPUT);
-    // GPIO14 is already configured by the MCPWM capture driver.
+    // Capture is optional; GPIO level polling works even when it failed.
+    gpio_set_direction(14, GPIO_MODE_INPUT);
     spi_bus_config_t bus = {.mosi_io_num = 10,
                             .miso_io_num = 11,
                             .sclk_io_num = 9,
@@ -433,7 +440,7 @@ bool send_beacon(void)
         return false;
     mapping_t m = snapshot();
     int64_t now = esp_timer_get_time();
-    if (!m.source || now - m.tick > 3 * SECOND ||
+    if (!m.source || now < m.tick || dispersion_us(&m, now) > SECOND ||
         !beacon_text(text, sizeof text, utc_at(m, now), p.lat, p.lon))
         return false;
     return enqueue(text, settings.lora_addr, settings.lora_netid, settings.lora_pwr);

@@ -42,6 +42,62 @@ static void test_udp(void)
     assert(out[1] == 16 && out[0] >> 6 == 3 && !memcmp(out + 12, "LCL", 4));
 }
 
+static void test_remote_steps(void)
+{
+    uint32_t self = address(101), ip = address(12);
+    int64_t epoch = 1800000000LL * NTP_NS;
+    uint8_t q[48] = {35}, p[48] = {36, 1};
+    ntp_peer_t s = {0};
+    ntp_stamp_ns(q + 40, epoch);
+    memcpy(p + 24, q + 40, 8);
+    ntp_stamp_ns(p + 32, epoch);
+    ntp_stamp_ns(p + 40, epoch + 1900000);
+    assert(!ip_sample(&s, ip, self, q, p, 48, NTP_NS, NTP_NS + 1000000));
+    // Train a remote map with an announced positive leap.
+    p[0] = 36 | 64;
+    for (int i = 1; i <= 10; i++) {
+        int64_t t = i * 64 * NTP_NS;
+        ntp_stamp_ns(p + 32, epoch + t);
+        ntp_stamp_ns(p + 40, epoch + t);
+        assert(ip_sample(&s, ip, self, q, p, 48, t, t + 2000000));
+    }
+    double rate = s.fit.rate, variance = s.fit.yy;
+    p[0] = 36;
+    int64_t t = 11 * 64 * NTP_NS;
+    ntp_stamp_ns(p + 32, epoch + t - NTP_NS);
+    ntp_stamp_ns(p + 40, epoch + t - NTP_NS);
+    assert(ip_sample(&s, ip, self, q, p, 48, t, t + 2000000));
+    assert(s.fit.rate == rate && s.fit.yy >= variance && s.map.step < -990000);
+    // An unannounced epoch change needs another coherent observation.
+    t += 64 * NTP_NS;
+    ntp_stamp_ns(p + 32, epoch + t + NTP_NS);
+    ntp_stamp_ns(p + 40, epoch + t + NTP_NS);
+    assert(!ip_sample(&s, ip, self, q, p, 48, t, t + 2000000));
+    assert(s.map.holdover && !fresh(s.map, t / 1000));
+    t += 64 * NTP_NS;
+    ntp_stamp_ns(p + 32, epoch + t + NTP_NS);
+    ntp_stamp_ns(p + 40, epoch + t + NTP_NS);
+    assert(ip_sample(&s, ip, self, q, p, 48, t, t + 2000000));
+    assert(fresh(s.map, t / 1000 + 1000) && s.fit.rate == rate);
+}
+
+static void test_long_radio(void)
+{
+    uint32_t self = address(101), ip = address(12);
+    uint8_t frame[RADIO_FRAME];
+    mapping_t m = {.source = PPS, .tick = SECOND, .utc = 1800000000LL * SECOND,
+                   .uncertainty = 2000};
+    ntp_peer_t s = {0};
+    int64_t t = m.utc * 1000;
+    assert(broadcast_frame(frame, ip, 9, m, SECOND, t, 0, 3600));
+    assert(!radio_sample(&s, self, 9, frame, sizeof frame, NTP_NS));
+    m.uncertainty = 2;
+    assert(broadcast_frame(frame, ip, 9, m, SECOND, t + 3600 * NTP_NS, t, 3600));
+    assert(radio_sample(&s, self, 9, frame, sizeof frame, 3601 * NTP_NS + 360000000));
+    // The correction carries the previous frame's dispersion, not this one.
+    assert(s.map.uncertainty >= 3000);
+}
+
 static void test_radio(void)
 {
     assert(frame_airtime_us(7, 0, 1) == 112896);
@@ -265,6 +321,8 @@ int main(void)
     assert(bank.selected == SAT_SLOT);
     handoff();
     test_udp();
+    test_remote_steps();
+    test_long_radio();
     test_radio();
     puts("FARID IP and interleaved LoRa tests passed");
 }

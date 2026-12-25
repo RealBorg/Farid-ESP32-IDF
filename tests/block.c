@@ -127,8 +127,8 @@ int main(void)
     assert(!b.complete && !b.count && b.nav.lat < 0 && b.nav.lon < 0);
     // Same PRN on two systems, GSA after GSV, multiple signals on GP12.
     const char *extra[] = {
-        "$GLGSV,1,1,01,12,30,220,18,0*00",
-        "$GPGSV,1,1,01,12,34,170,00,0*00",
+        "$GLGSV,1,1,01,12,30,220,18,0*41",
+        "$GPGSV,1,1,01,12,34,170,00,0*56",
         sample[2], sample[5]
     };
     for (unsigned i = 0; i < 4; i++)
@@ -137,5 +137,16 @@ int main(void)
     assert(b.count == 5);
     assert(!strcmp(b.GNGSV[1].id, "GP12") && b.GNGSV[1].used && b.GNGSV[1].snr == 25);
     assert(!strcmp(b.GNGSV[2].id, "GL12") && !b.GNGSV[2].used);
+    // Invalid checksum must not replace the current block.
+    const char bad[] = "$GNGGA,123403.000,1230.00000,S,04515.00000,W,1,08,1.2,238.4,M,45.3,M,,*00";
+    int64_t tick = b.nav.tick;
+    block_add(&b, bad, strlen(bad), 3 * SECOND, 9600);
+    assert(b.nav.tick == tick);
+    nav_state_t saved = {.position = {.quality = 1, .lat = 48, .lon = 16, .alt = NAN},
+                         .epoch = 1798204216};
+    api = nav_json(&saved, 1, 0);
+    assert(!strcmp(cJSON_GetObjectItem(api,"fix")->valuestring, "NONE"));
+    assert(cJSON_GetObjectItem(api,"latitude")->valuedouble == 48.);
+    cJSON_Delete(api);
     puts("FARID block tests passed");
 }

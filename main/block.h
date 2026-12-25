@@ -42,3 +42,7 @@ void block_finish(block_t *b);
 void block_json(const block_t *b, cJSON *o);
 void publish_block(const block_t *b, int64_t epoch);
 void read_block(block_t *b);
+bool load_position(position_t *p, int64_t *epoch);
+bool save_position(position_t p, int64_t epoch);
+bool checkpoint_position(void);
+void navigation_pause(void);

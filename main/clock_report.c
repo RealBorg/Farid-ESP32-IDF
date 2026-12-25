@@ -34,7 +34,7 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
         snprintf(raw, sizeof raw, "%" PRId64, m->rx_minus_tx_ns);
     if (live)
         snprintf(score, sizeof score, "%" PRIu64, distance);
-    mapping_t served = serving_clock(bank, bank->selected);
+    mapping_t served = selected_clock(bank);
 
     const learner_t *l = bank->offsets + i;
     char learned[24] = "null", residual[32];
@@ -60,7 +60,7 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
         "\"dispersion_us\":%" PRId64 ",\"root_distance_us\":%s,\"rx_minus_tx_ns\":%s,"
         "\"learned_offset_ns\":%s,\"applied_offset_ns\":%" PRId32 ",\"calibration_samples\":%u,"
         "\"corrected_minus_selected_ns\":%s,\"calibration_floor_us\":%" PRIu32 "}",
-        clock_kind(m), peer, i == bank->selected ? "true" : "false",
+        clock_kind(m), peer, i == bank->selected && !bank->standby.source ? "true" : "false",
         live ? "true" : "false", (unsigned)(live ? (m->stratum ? m->stratum : 1) : 16), m->samples,
         now - m->tick, m->baseline_us, m->step, (int64_t)(ns / NTP_NS), (int64_t)(ns % NTP_NS), ns / 1000 - now, delta, pps_delta,
         m->phase_correction_ns, m->ppb, m->frequency_adjustment_ppb, m->fit_ppb,
@@ -103,7 +103,7 @@ bool clock_report(const clock_bank_t *bank, report_sink_t send, void *ctx)
         "\"comparisons_ns\":{\"lora_minus_ntp\":%s,"
         "\"nmea_minus_pps\":%s,\"lora_minus_pps\":%s,\"ntp_minus_pps\":%s,"
         "\"lora_minus_nmea\":%s,\"ntp_minus_nmea\":%s},\"clocks\":{",
-        input, bank->nmea_correction_us, clock_kind(bank->clocks + bank->selected), bank->now,
+        input, bank->nmea_correction_us, bank->standby.source ? "standby" : clock_kind(bank->clocks + bank->selected), bank->now,
         bank->ranked_at, ln, np, lp, ipps, ls, is);
     if (n < 0 || (size_t)n >= sizeof buf || !send(ctx, buf, n))
         return false;

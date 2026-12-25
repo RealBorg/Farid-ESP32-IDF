@@ -30,17 +30,24 @@ static int64_t midnight(int y, int m, int d)
     }
     return 0;
 }
-void pulse(receiver_t *r, int64_t t)
+void pulse_ns(receiver_t *r, int64_t ns)
 {
+    int64_t t = (ns + 500) / 1000;
     int64_t dt = t - r->edge;
     if (t <= r->edge)
         return;
     r->previous = dt >= 950000 && dt <= 1050000 ? r->edge : 0;
+    r->previous_ns = r->previous ? r->edge_ns : 0;
     r->edge = t;
+    r->edge_ns = ns;
+}
+void pulse(receiver_t *r, int64_t t)
+{
+    pulse_ns(r, t * 1000);
 }
 static void pair_time(receiver_t *r)
 {
-    if (!r->date || !r->gga_tick || r->date % 86400 != r->tod ||
+    if (!r->date || !r->gga_tick || r->date_tod != r->tod ||
         r->date_tick < r->gga_tick || r->date_tick - r->gga_tick > 2500000)
         return;
     int64_t tick = r->gga_tick;
@@ -55,7 +62,8 @@ static void pair_time(receiver_t *r)
     // A previous class retains its fit, but cannot keep serving stale quality.
     for (unsigned i = 0; i < PPS - COARSE; i++)
         r->serial[i].map.satellite = false;
-    r->pps_input_ns = fix == 3 ? 10 : 0;
+    // Use the specified 20 ns as a conservative input sigma until characterized.
+    r->pps_input_ns = fix == 3 ? 20 : 0;
     if (!r->pps_input_ns)
         r->pulse_map.pps_invalid = true;
     int64_t utc = r->date * SECOND + r->frac + r->wire + r->calibration;
@@ -68,20 +76,42 @@ static void pair_time(receiver_t *r)
         if (r->pulse_map.pairs && r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
             if (r->pulse_map.pairs < 3)
                 r->pulse_map.pairs++;
-        } else
+        } else {
             r->pulse_map.pairs = 1;
+            r->pulse_map.pps_invalid = true;
+            r->pulse_map.holdover = true;
+        }
         r->paired_epoch = r->date;
         r->paired = edge;
+        r->paired_ns = r->gga_edge_ns;
         if (r->pulse_map.pairs == 3) {
             int64_t corr = lag * r->pulse_map.ppb / 1000000000;
             calibrate(r, extra + corr, tick);
             discipline(r, r->date * SECOND + lag + corr, tick, PPS);
+            r->pulse_map.leap = r->tod == 86400 ? 1 : 0;
         }
     } else {
         r->pulse_map.pairs = 0;
         r->pulse_map.pps_invalid = true;
     }
+    // A single contradictory satellite label must not become a fresh fallback
+    // while PPS is requalifying. Confirm a new epoch on another observation.
+    serial_clock_t *serial = &r->serial[src - COARSE];
+    mapping_t *m = &serial->map;
+    if (src != COARSE && m->source && llabs(utc - utc_at(*m, tick)) > SECOND / 4) {
+        int64_t raw = utc - tick;
+        int64_t dt = tick - serial->pending_tick;
+        if (!serial->pending_tick || dt <= 0 || dt > 30 * SECOND ||
+            llabs(raw - serial->pending_raw - (dt / 1000000000 * m->ppb + dt % 1000000000 * m->ppb / 1000000000)) > SECOND / 4) {
+            serial->pending_tick = tick;
+            serial->pending_raw = raw;
+            r->processed_epoch = 0;
+            return;
+        }
+    }
+    serial->pending_tick = 0;
     discipline(r, utc, tick, src);
+    serial->map.leap = r->tod == 86400 ? 1 : 0;
 }
 static int hexval(char c)
 {
@@ -112,24 +142,33 @@ size_t valid_nmea(const char *line, size_t len)
         return false;
     return n;
 }
-bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
+unsigned nmea_fields(const char *line, size_t len, char buf[251], const char *fields[32])
 {
     size_t n = valid_nmea(line, len);
     if (!n)
-        return false;
-    char buf[251], *fields[32];
-    int count = 1;
+        return 0;
+    unsigned count = 1;
     memcpy(buf, line, n - 3);
     buf[n - 3] = 0;
     fields[0] = buf;
     for (char *p = buf; *p; p++)
         if (*p == ',') {
             if (count == 32)
-                return false;
+                return 0;
             *p = 0;
             fields[count++] = p + 1;
         }
-    char *type = buf + 3;
+    return count;
+}
+
+bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
+{
+    char buf[251];
+    const char *fields[32];
+    unsigned count = nmea_fields(line, len, buf, fields);
+    if (count < 2)
+        return false;
+    const char *type = buf + 3;
     if (!strcmp(buf, "$GNGSA")) {
         if (count < 18 || strlen(fields[2]) != 1 || fields[2][0] < '1' || fields[2][0] > '3')
             return false;
@@ -139,7 +178,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
         return true;
     }
     if (!strcmp(type, "GSV")) {
-        for (int i = 7; i < count; i += 4) {
+        for (unsigned i = 7; i < count; i += 4) {
             int size = strlen(fields[i]);
             if (size && size <= 2 && digits(fields[i], size) > 0)
                 r->signal = tick;
@@ -150,7 +189,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
     if (strlen(t) < 6)
         return false;
     int h = digits(t, 2), m = digits(t + 2, 2), s = digits(t + 4, 2);
-    if (h < 0 || m < 0 || s < 0 || h >= 24 || m >= 60 || s >= 60)
+    if (h < 0 || m < 0 || s < 0 || h >= 24 || m >= 60 || (s >= 60 && !(s == 60 && h == 23 && m == 59)))
         return false;
     int frac = 0, scale = 100000;
     if (t[6]) {
@@ -175,6 +214,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
         r->gga_tick = tick;
         r->wire = wire_us(len, r->baud ? r->baud : 9600);
         r->gga_edge = !r->previous ? 0 : tick < r->edge ? r->previous : r->edge;
+        r->gga_edge_ns = !r->previous ? 0 : tick < r->edge ? r->previous_ns : r->edge_ns;
     } else {
         int64_t day = 0;
         if (!strcmp(type, "RMC") && count >= 10 && strlen(fields[9]) == 6 &&
@@ -188,6 +228,7 @@ bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick)
         if (!day)
             return false;
         r->date = day + tod;
+        r->date_tod = tod;
         r->date_tick = tick;
     }
     pair_time(r);

@@ -24,7 +24,7 @@ typedef struct {
     int16_t fraction_ns;
     double phase_var, phase_rate_cov, rate_var, fit_ppb;
     uint32_t samples;
-    bool calibrated, satellite, pps_invalid;
+    bool calibrated, satellite, pps_invalid, holdover;
     uint32_t pps_input_ns; // receiver-only observation sigma, before capture error
     int64_t pps_tick, reference_utc, baseline_us;
     uint32_t nmea_error;
@@ -54,7 +54,7 @@ typedef struct {
     mapping_t map;
     clock_fit_t fit;
     series_t jitter, offsets, ticks;
-    int64_t start, prev_offset, prev_delta;
+    int64_t start, prev_offset, prev_delta, pending_tick, pending_raw;
 } serial_clock_t;
 typedef struct {
     serial_clock_t serial[PPS - COARSE]; // indexed by source - COARSE
@@ -67,10 +67,11 @@ typedef struct {
     double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
     int64_t date, date_tick, gga_tick, gga_edge, processed_tick, processed_epoch;
-    int tod, frac, wire, bias, baud, calibration;
+    int64_t edge_ns, previous_ns, gga_edge_ns, paired_ns;
+    int tod, date_tod, frac, wire, bias, baud, calibration;
     bool fixed;
     unsigned dimension;
-    uint32_t pps_input_ns;
+    uint32_t pps_input_ns, capture_quantum_ns;
 } receiver_t;
 int64_t capture_us(int64_t origin, uint32_t per_us, uint32_t count, int64_t now);
 int64_t utc_at(mapping_t m, int64_t tick);
@@ -79,7 +80,13 @@ bool fresh(mapping_t m, int64_t tick);
 void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t source);
 void calibrate(receiver_t *r, int us, int64_t tick);
 void pulse(receiver_t *r, int64_t tick);
+void pulse_ns(receiver_t *r, int64_t ns);
+// RTC elapsed time is not measured by the calibrated running oscillator.
+mapping_t standby_clock(mapping_t m, int64_t before, int64_t after, unsigned rtc_error_ppm);
+void clock_rephase(clock_fit_t *f, int64_t tick, int64_t offset, double fraction_us,
+                   double noise, double q);
 size_t valid_nmea(const char *line, size_t len);
+unsigned nmea_fields(const char *line, size_t len, char buf[251], const char *fields[32]);
 bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick);
 extern int ntp_precision;
 void measure_precision(int64_t (*read_tick)(void));

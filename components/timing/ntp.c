@@ -76,7 +76,7 @@ bool reply(history_t *h, uint32_t ip, const uint8_t *q, size_t len, mapping_t m,
     const char *ref = ntp_reference(&m, tick);
     bool local = !strcmp(ref, "LCL");
     bool remote = !local && (m.source == RADIO_TIME || m.source == IP_TIME);
-    out[0] = (local ? 0xc0 : remote ? m.leap << 6 : 0) | (v << 3) | 4;
+    out[0] = (local ? 0xc0 : m.leap << 6) | (v << 3) | 4;
     out[1] = local ? 16 : remote ? m.stratum : 1;
     out[2] = 4;
     out[3] = (uint8_t)ntp_precision;

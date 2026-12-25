@@ -93,8 +93,14 @@ static void observations(block_t *b, const char *prefix, const char **f, unsigne
 // The UART owner has already validated the checksum and framing.
 void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsigned baud)
 {
-    if (length < 10 || length > 250 || !baud) return;
-    if (!memcmp(line, "$GNGGA,", 7)) {
+    if (!baud)
+        return;
+    char buffer[251];
+    const char *f[32];
+    unsigned n = nmea_fields(line, length, buffer, f);
+    if (n < 2)
+        return;
+    if (!strcmp(f[0], "$GNGGA")) {
         memset(b, 0, sizeof *b);
         b->start = tick - wire_us(length, baud);
         b->nav.tick = tick;
@@ -102,22 +108,8 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
     }
     if (!b->nav.tick || b->complete) return;
     b->end = tick;
-    b->complete = !memcmp(line, "$GPTXT,", 7);
-    const char *star = memchr(line + 7, '*', length - 7);
-    if (!star) return;
-    char key[6] = {0}, fields[251];
-    memcpy(key, line + 1, 5);
-    const char *f[32] = {key, fields};
-    unsigned n = 2;
-    char *p = fields;
-    for (const char *s = line + 7; s < star; s++) {
-        if (*s == ',') {
-            if (n == 32) { b->truncated = true; return; }
-            *p++ = 0;
-            f[n++] = p;
-        } else *p++ = *s;
-    }
-    *p++ = 0;
+    b->complete = !strcmp(f[0], "$GPTXT");
+    const char *key = f[0] + 1;
     const char *type = key + 2;
     if (!strcmp(type, "GSA")) {
         solution(b, f, n);
@@ -132,11 +124,12 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         return;
     }
     unsigned i = b->lines++;
-    memcpy(b->records[i].key, key, sizeof key);
-    memcpy(b->records[i].fields, fields, p - fields);
+    memcpy(b->records[i].key, key, sizeof b->records[i].key);
+    size_t field_bytes = f[n - 1] + strlen(f[n - 1]) + 1 - f[1];
+    memcpy(b->records[i].fields, f[1], field_bytes);
     b->records[i].n = n;
     position_t *a = &b->nav;
-    if (!strcmp(f[0], "GNGGA") && n >= 10) {
+    if (!strcmp(f[0], "$GNGGA") && n >= 10) {
         a->lat = nmea_degrees(f[2], f[3], true);
         a->lon = nmea_degrees(f[4], f[5], false);
         a->alt = value(f[9]);
@@ -145,8 +138,7 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         if (strlen(f[6]) == 1 && *f[6] >= '1' && *f[6] <= '5' &&
             isfinite(a->lat) && isfinite(a->lon)) {
             b->position_valid = true;
-            if (isfinite(a->alt))
-                a->quality = *f[6] - '0';
+            a->quality = *f[6] - '0';
         }
     } else if (!strcmp(type, "RMC") && n >= 9 && !strcmp(f[2], "A")) {
         double speed = value(f[7]), course = value(f[8]);
@@ -280,9 +272,9 @@ cJSON *nav_json(const nav_state_t *s, int64_t now, int64_t utc)
     bool recent = s->tick && now >= s->tick && now - s->tick <= 3 * SECOND;
     int fix = recent ? s->fix : 0;
     cJSON_AddStringToObject(o, "source", "NMEA");
-    number(o, "latitude", p->tick ? p->lat : NAN);
-    number(o, "longitude", p->tick ? p->lon : NAN);
-    number(o, "altitude", p->tick ? p->alt : NAN);
+    number(o, "latitude", p->quality || p->tick ? p->lat : NAN);
+    number(o, "longitude", p->quality || p->tick ? p->lon : NAN);
+    number(o, "altitude", p->quality || p->tick ? p->alt : NAN);
     number(o, "velocity", p->tick ? p->speed / 3.6 : NAN);
     number(o, "course", p->tick ? p->course : NAN);
     number(o, "time", utc ? (double)utc : NAN);

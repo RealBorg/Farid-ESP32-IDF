@@ -12,6 +12,13 @@
 
 #include <stdatomic.h>
 
+static atomic_uint reset_generation;
+
+void ip_client_reset(void)
+{
+    atomic_fetch_add(&reset_generation, 1);
+}
+
 static _Atomic(const char *) result_code = "waiting_for_sta";
 
 const char *ip_client_status(void)
@@ -75,13 +82,21 @@ static const char *query(ntp_peer_t *peer)
 static void ip_task(void *arg)
 {
     ntp_peer_t peer = {0};
+    unsigned generation = atomic_load(&reset_generation);
     for (;;) {
+        unsigned current = atomic_load(&reset_generation);
+        if (generation != current) {
+            peer = (ntp_peer_t){0};
+            generation = current;
+        }
         if (network_mode() != LINK_STA || !station_ready()) {
             result_code = "waiting_for_sta";
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
         const char *status = query(&peer);
+        if (atomic_load(&reset_generation) != generation)
+            continue;
         result_code = status;
         if (!strcmp(status, "accepted"))
             remote_time(IP_SLOT, peer.map);
@@ -90,10 +105,12 @@ static void ip_task(void *arg)
             if (!strcmp(status, "reference_loop") || !strcmp(status, "unsynchronized")) {
                 peer = (ntp_peer_t){0};
                 remote_time(IP_SLOT, peer.map);
-            }
+            } else if (peer.map.holdover)
+                remote_time(IP_SLOT, peer.map);
             note("NTP: %s", status);
         }
-        vTaskDelay(pdMS_TO_TICKS(64000));
+        for (int i = 0; i < 64 && atomic_load(&reset_generation) == generation; i++)
+            vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 

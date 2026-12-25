@@ -6,11 +6,12 @@
 
 static const char header[] = "unix,latitude,longitude,altitude_m\r\n";
 
-void buffer_record(track_buffer_t *b, point_t p)
+void buffer_record(track_buffer_t *b, point_t p, int64_t tick)
 {
-    if (b->last_sec && p.sec - b->last_sec < INTERVAL)
+    if (b->sampled && tick - b->last_tick < INTERVAL)
         return;
-    b->last_sec = p.sec;
+    b->last_tick = tick;
+    b->sampled = true;
     b->data[b->next++ % CAPACITY] = p;
     if (b->count < CAPACITY)
         b->count++;

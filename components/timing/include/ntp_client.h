@@ -9,6 +9,8 @@ typedef struct {
     clock_fit_t fit;
     int64_t previous_pps_ns;
     int64_t local, utc, previous_rx, previous_tx;
+    int64_t pending_local, pending_utc;
+    uint8_t previous_header[16];
     bool previous_pps_sender;
     uint32_t ip;
 } ntp_peer_t;
@@ -55,6 +57,7 @@ typedef struct {
     } ip_at_rx[RADIO_PEERS];
     learner_t offsets[CLOCK_COUNT];
     mapping_t clocks[CLOCK_COUNT];
+    mapping_t standby;
     unsigned selected, radio, live_mask;
     int64_t now, ranked_at;
     int32_t nmea_correction_us;
@@ -65,6 +68,7 @@ void capture_ip_reference(clock_bank_t *b, unsigned slot, int64_t edge);
 void learn_offset(clock_bank_t *b, unsigned slot, int64_t now, int manual_us);
 uint64_t root_distance_us(const mapping_t *m, int64_t tick);
 mapping_t serving_clock(const clock_bank_t *bank, unsigned slot);
+mapping_t selected_clock(const clock_bank_t *bank);
 unsigned serial_slot(const clock_bank_t *bank);
 unsigned local_slot(const clock_bank_t *bank, int64_t now);
 void maintain_clocks(clock_bank_t *bank, int64_t now);

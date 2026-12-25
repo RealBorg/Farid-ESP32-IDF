@@ -65,34 +65,65 @@ static bool update(ntp_peer_t *s, source_t source, uint32_t ip, const uint8_t *p
     bool continuous =
         s->fit.tick && s->ip == ip && tick <= s->map.valid_until && s->map.stratum == p[1] + 1;
     int64_t prior = 0;
+    bool step = false;
     if (continuous) {
-        if (tick <= s->fit.tick || utc <= s->utc)
+        if (tick <= s->fit.tick)
             return false;
         prior = utc_ns_at(&s->map, tick);
-        if (llabs(utc - local % 1000 - prior) > NTP_NS / 4)
-            return false;
+        int64_t error = utc - local % 1000 - prior;
+        if (llabs(error) > NTP_NS / 4) {
+            // An announced leap is a phase change, not oscillator drift.
+            bool leap = (s->map.leap == 1 && llabs(error + NTP_NS) < NTP_NS / 4) ||
+                        (s->map.leap == 2 && llabs(error - NTP_NS) < NTP_NS / 4);
+            bool confirmed = s->pending_local && local > s->pending_local &&
+                llabs((utc - s->pending_utc) - (local - s->pending_local)) <
+                    NTP_NS / 4 + (local - s->pending_local) / 1000;
+            if (!leap && !confirmed) {
+                s->pending_local = local;
+                s->pending_utc = utc;
+                if (!s->map.holdover)
+                    s->map.revision++;
+                s->map.holdover = true;
+                return false;
+            }
+            step = true;
+        }
+    } else if (s->fit.tick && s->ip == ip && tick > s->fit.tick) {
+        step = true;
+        prior = utc_ns_at(&s->map, tick);
     } else {
         s->fit = (clock_fit_t){0};
     }
+    s->pending_local = s->pending_utc = 0;
     // Provisional oscillator random walk in ppm²/s. High-delay network
     // measurements get lower weight. Keep the 1 ms radio bias allowance.
     const double walk = 0.0001;
     double sigma = source == RADIO_TIME ? 10.0 : fmax(1.0, delay / 2000.);
     int64_t offset = utc - local;
-    clock_observe(&s->fit, tick, offset / 1000, (offset % 1000) / 1000., sigma * sigma, walk, 0,
-                  2500);
+    if (step)
+        clock_rephase(&s->fit, tick, offset / 1000, (offset % 1000) / 1000., sigma * sigma, walk);
+    else
+        clock_observe(&s->fit, tick, offset / 1000, (offset % 1000) / 1000., sigma * sigma, walk, 0,
+                      2500);
     int64_t root = (int32_t)get32(p + 4) + delay * 65536 / NTP_NS;
     mapping_t next = {.source = source,
                       .raw = offset / 1000,
                       .valid_until = expiry / 1000,
                       .walk = walk,
-                      .revision = s->map.revision + !continuous,
+                      .revision = s->map.revision + (!continuous || step || s->map.holdover),
                       .samples = continuous ? s->map.samples : 0,
                       .upstream = ip,
                       .leap = p[0] >> 6,
                       .stratum = p[1] + 1,
                       .root_delay = root > 0 ? root : 0};
     clock_publish(&next, &s->fit, prior, s->map.ppb);
+    if (step) {
+        next.step = (utc - local % 1000 - prior) / 1000;
+        next.step_tick = tick;
+    } else {
+        next.step = s->map.step;
+        next.step_tick = s->map.step_tick;
+    }
     next.reference_utc = next.utc;
     next.observation_ns = utc;
     next.event_ns = local;
@@ -111,10 +142,10 @@ bool ip_sample(ntp_peer_t *s, uint32_t ip, uint32_t self, const uint8_t q[48], c
         t4 <= t1 || t4 - t1 > 2 * NTP_NS)
         return false;
     int64_t rx = ntp_read_ns(p + 32), tx = ntp_read_ns(p + 40);
-    if (!rx || tx < rx || tx - rx > t4 - t1 + 1000000)
+    if (!rx || tx < rx || tx - rx > t4 - t1)
         return false;
     int64_t rtt = t4 - t1 - (tx - rx);
-    return update(s, IP_TIME, ip, p, t1 + (t4 - t1) / 2, rx + (tx - rx) / 2, rtt > 0 ? rtt : 0,
+    return update(s, IP_TIME, ip, p, t1 + (t4 - t1) / 2, rx + (tx - rx) / 2, rtt,
                   t4 + 192 * NTP_NS);
 }
 
@@ -170,15 +201,20 @@ bool radio_sample(ntp_peer_t *s, uint32_t self, uint8_t net, const uint8_t *f, s
     if (p[2] > 12)
         return false;
     int64_t interval = NTP_NS << p[2];
-    if (s->ip == ip && tx <= s->previous_tx && rx - s->previous_rx <= 2 * interval)
+    if (s->ip == ip && rx <= s->previous_rx)
         return false;
     // RFC 9769 section 4. A missing broadcast breaks the pair. Re-prime
     // with the current packet, never pair an old edge with a new origin.
     bool paired = s->ip == ip && s->previous_rx && prev && rx > s->previous_rx &&
                   rx - s->previous_rx <= interval * 2 &&
                   llabs(prev - s->previous_tx) < NTP_NS / 4 &&
-                  llabs((tx - prev) - (rx - s->previous_rx)) < NTP_NS / 4;
-    bool ok = paired && update(s, RADIO_TIME, ip, p, s->previous_rx, prev, 0, rx + 2 * interval);
+                  llabs((tx - prev) - (rx - s->previous_rx)) <
+                      NTP_NS / 4 + (rx - s->previous_rx) / 1000;
+    // The correction dates the previous frame: use its reference metadata,
+    // not the metadata of the packet carrying the correction.
+    if (paired && (p[1] != s->previous_header[1] || memcmp(p + 12, s->previous_header + 12, 4)))
+        paired = false;
+    bool ok = paired && update(s, RADIO_TIME, ip, s->previous_header, s->previous_rx, prev, 0, rx + 2 * interval);
     s->ip = ip;
     bool sender = p[1] == 1 && !memcmp(p + 12, "PPS", 4) && get32(p + 8) <= 65;
     if (ok)
@@ -191,6 +227,7 @@ bool radio_sample(ntp_peer_t *s, uint32_t self, uint8_t net, const uint8_t *f, s
     s->previous_pps_ns = 0;
     s->previous_rx = rx;
     s->previous_tx = tx;
+    memcpy(s->previous_header, p, sizeof s->previous_header);
     return ok;
 }
 
@@ -205,7 +242,7 @@ const char *clock_kind(const mapping_t *m)
 
 uint64_t root_distance_us(const mapping_t *m, int64_t tick)
 {
-    if (!strcmp(ntp_reference(m, tick), "LCL"))
+    if (!fresh(*m, tick))
         return UINT64_MAX;
     return dispersion_us(m, tick) + (m->root_delay * SECOND + 131071) / 131072;
 }
@@ -302,7 +339,7 @@ void learn_offset(clock_bank_t *b, unsigned slot, int64_t now, int manual_us)
         error = m->rx_minus_tx_ns;
         ref = m->event_ns;
         training = PPS;
-    } else if (!radio && pps->source == PPS && pps->pps_tick &&
+    } else if (!radio && pps->source == PPS && !pps->holdover && pps->pps_tick &&
                m->tick >= pps->tick && m->tick - pps->tick <= 30 * SECOND &&
                dispersion_us(pps, m->tick) <= 1000) {
         // Includes brief PPS holdover across quality transitions.
@@ -406,6 +443,8 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
     // an unrelated stale mapping merely because it has a newer tick.
     if (!mask && b->clocks[old].source)
         b->selected = old;
+    if (mask)
+        b->standby = (mapping_t){0};
     bool loss = (b->live_mask & (1U << PPS_SLOT)) && !(mask & (1U << PPS_SLOT));
     bool handoff = old == PPS_SLOT && b->selected == serial;
     if (new_serial || (fresh(*p, now) && b->selected != serial))
@@ -413,7 +452,7 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
     // Align once at handoff, then freeze. Never bridge an epoch slip,
     // a stale PPS anchor, or a discontinuity of the serial clock.
     if ((handoff || (loss && !b->nmea_correction_us)) && !new_serial && fresh(*s, now) &&
-        p->source == PPS && now >= p->tick && now - p->tick <= 4 * SECOND) {
+        p->source == PPS && !p->holdover && now >= p->tick && now - p->tick <= 4 * SECOND) {
         int64_t delta = utc_at(*p, now) - utc_at(*s, now);
         b->nmea_correction_us = llabs(delta) < SECOND / 4 ? (int32_t)delta : 0;
     }
@@ -422,4 +461,11 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
     b->serial_revision = s->revision;
     b->pulse_sigma_ns = p->pps_input_ns;
     b->live_mask = mask;
+}
+
+mapping_t selected_clock(const clock_bank_t *b)
+{
+    if (!b->live_mask && b->standby.source)
+        return b->standby;
+    return serving_clock(b, b->selected);
 }

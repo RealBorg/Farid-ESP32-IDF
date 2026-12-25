@@ -23,6 +23,8 @@ int64_t utc_at(mapping_t m, int64_t tick)
 }
 const char *clock_source(mapping_t m, int64_t now)
 {
+    if (m.holdover)
+        return "HOLDOVER";
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return !fresh(m, now) ? "HOLDOVER" : m.source == RADIO_TIME ? "LoRa" : "NTP";
     static const char *names[] = {"WAIT", "NMEA_RTC", "NMEA_SAT", "NMEA_2D", "NMEA_3D", "NMEA_PPS"};
@@ -34,6 +36,8 @@ const char *clock_source(mapping_t m, int64_t now)
 
 bool fresh(mapping_t m, int64_t t)
 {
+    if (m.holdover)
+        return false;
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return t >= m.tick && t <= m.valid_until;
     return !m.pps_invalid && (m.source == PPS || (m.source >= SIGNAL && m.satellite)) &&
@@ -91,7 +95,7 @@ void calibrate(receiver_t *r, int us, int64_t tick)
 // = q*(T1+T2)/3 + R*(1/T1² + (1/T1+1/T2)² + 1/T2²).
 // Remove phase measurement noise. Longer intervals resolve smaller walks.
 // Keep accumulated evidence across locks, never difference across a gap.
-static double observe_walk(receiver_t *r, int64_t tick, int64_t offset, bool restart)
+static double observe_walk(receiver_t *r, int64_t tick, int64_t offset, double tick_var, bool restart)
 {
     if (restart)
         r->consecutive = 0;
@@ -104,7 +108,7 @@ static double observe_walk(receiver_t *r, int64_t tick, int64_t offset, bool res
             b->span = 0;
         } else {
             double span = (tick - b->tick) / 1e6;
-            double slope = (offset - b->offset) / span;
+            double slope = (offset - b->offset) / (1000. * span);
             if (b->span) {
                 double k = (span + b->span) / 3;
                 b->jitter +=
@@ -123,7 +127,7 @@ static double observe_walk(receiver_t *r, int64_t tick, int64_t offset, bool res
     // noise. Retain the largest statistically resolved excess across scales,
     // plus the sampling limit from the longest supported baseline.
     stability_t *first = r->scales;
-    double noise = first->count ? fmax(TICK_VAR, first->sum / first->jitter) : TICK_VAR;
+    double noise = first->count ? fmax(tick_var, first->sum / first->jitter) : tick_var;
     double resolved = 0, limit = 0;
     for (unsigned i = 0; i < sizeof r->scales / sizeof *r->scales; i++) {
         stability_t *b = r->scales + i;
@@ -192,6 +196,40 @@ void clock_observe(clock_fit_t *f, int64_t tick, int64_t offset, double fraction
                         2 * k * (1 - k * t) * prev_xy + q * t * (1 - k * t + square(k * t) / 3));
 }
 
+// A phase discontinuity is not a frequency observation. Re-anchor the
+// phase and retain the frequency estimate and its propagated covariance.
+void clock_rephase(clock_fit_t *f, int64_t tick, int64_t offset, double fraction_us,
+                   double noise, double q)
+{
+    double dt = fmax(0, (tick - f->tick) / 1e6);
+    *f = (clock_fit_t){.tick = tick, .origin = offset, .phase = fraction_us,
+                       .rate = f->rate, .xx = noise, .yy = f->yy + q * dt};
+}
+
+mapping_t standby_clock(mapping_t m, int64_t before, int64_t after, unsigned rtc_error_ppm)
+{
+    if (!m.source || before < m.tick || after < before)
+        return (mapping_t){0};
+    int64_t ns = utc_ns_at(&m, before);
+    double slept = (after - before) / 1e6;
+    m.uncertainty = bound(dispersion_us(&m, before) + (double)rtc_error_ppm * slept);
+    m.utc = (ns + 500) / 1000 + after - before;
+    m.fraction_ns = ns - ((ns + 500) / 1000) * 1000;
+    m.tick = after;
+    m.holdover = true;
+    m.satellite = false;
+    m.pps_invalid = true;
+    m.pps_tick = m.valid_until = 0;
+    m.nmea_error = 0;
+    // Phase uncertainty is re-anchored, frequency uncertainty is retained.
+    m.phase_var = square(m.uncertainty / 3.);
+    m.phase_rate_cov = 0;
+    m.phase_sigma = bound(sqrt(m.phase_var));
+    m.leap = 0;
+    m.revision++;
+    return m;
+}
+
 static void observe(clock_fit_t *f, int64_t tick, int64_t offset, double noise, double q,
                     double seed, double seed_var)
 {
@@ -251,6 +289,8 @@ static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
     clock_fit_t *p = &r->pps;
     int64_t edge = r->paired == r->gga_edge && r->paired && tick == r->gga_tick ? r->paired : tick;
     int64_t offset = edge == tick ? raw : r->paired_epoch * SECOND - edge;
+    int64_t fraction_ns = edge != tick && r->paired_ns ? edge * 1000 - r->paired_ns : 0;
+    double tick_var = r->capture_quantum_ns ? square(r->capture_quantum_ns / 1000.) / 12 : TICK_VAR;
     if (edge <= p->tick)
         return;
     double rate = p->tick ? p->rate : r->initial_ppm;
@@ -264,16 +304,16 @@ static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
     // Estimate oscillator wander from precise edges only. Including weak
     // fixes here would turn receiver phase noise into persistent drift.
     double input = r->pps_input_ns / 1000.;
-    double noise = TICK_VAR;
+    double noise = tick_var;
     if (input <= 1)
-        noise = observe_walk(r, edge, offset, reset);
+        noise = observe_walk(r, edge, offset * 1000 + fraction_ns, tick_var, reset);
     else {
         r->consecutive = 0;
         if (!r->walk)
             r->walk = 9 * TICK_VAR;
     }
     noise += square(input);
-    observe(p, edge, offset, noise, r->walk, rate, var);
+    clock_observe(p, edge, offset, fraction_ns / 1000., noise, r->walk, rate, var);
     // Publish at GGA time for track association. Keep the fit at the edge.
     clock_fit_t projected = *p;
     predict(&projected, tick, r->walk);
@@ -281,6 +321,7 @@ static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
     clock_publish(m, &projected, prior, m->ppb);
     m->pps_input_ns = r->pps_input_ns;
     m->pps_invalid = false;
+    m->holdover = false;
     // The classification may include persistent time bias. Do not let
     // repeated weak observations average away the advertised error floor.
     if (m->uncertainty < 3 * input)
@@ -301,7 +342,8 @@ static void serial_sample(receiver_t *r, serial_clock_t *s, int64_t tick, int64_
     int64_t prior = m->source ? utc_ns_at(m, tick) : 0;
     if (reset) {
         record_step(m, tick, raw + tick - utc_at(*m, tick));
-        s->fit = (clock_fit_t){0};
+        if (s->fit.tick)
+            clock_rephase(&s->fit, tick, raw, 0, fmax(square(r->bias / 3.), 1e6), 0);
         s->start = tick;
         m->samples = 0;
     }
@@ -323,7 +365,8 @@ static void serial_sample(receiver_t *r, serial_clock_t *s, int64_t tick, int64_
     noise = fmax(TICK_VAR, noise);
     m->nmea_sigma = bound(sqrt(noise));
     // Limit the leverage of unusually quiet windows on the long-term slope.
-    observe(&s->fit, tick, raw, fmax(noise, 1e6), 0, 0, square(RATE_LIMIT / 3));
+    if (s->fit.tick != tick)
+        observe(&s->fit, tick, raw, fmax(noise, 1e6), 0, 0, square(RATE_LIMIT / 3));
     clock_fit_t current = s->fit;
     series_t projected = {0};
     for (unsigned i = 0; i < s->offsets.count; i++)

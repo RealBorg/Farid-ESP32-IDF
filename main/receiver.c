@@ -1,4 +1,5 @@
 #include "casic.h"
+#include "clock_service.h"
 #include "observations.h"
 #include "controls.h"
 #include "ntp_client.h"
@@ -23,212 +24,25 @@
 #include <string.h>
 
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
-static mapping_t cached_clock;
 static receiver_t receiver = {.bias = CONFIG_FARID_BIAS_MS * 1000};
 
 static activity_t activity;
-// Each estimator owns its filter. Publish value copies only. Never do
-// selection arithmetic, JSON formatting or I/O inside the PPS spinlock.
-static clock_bank_t bank;
-static SemaphoreHandle_t bank_lock;
-static uint32_t generation, last_revision, last_peer;
-static source_t last_source;
-static int32_t last_applied;
-static int64_t last_edge_ns;
-static calibration_t offsets;
-
-void checkpoint_clocks(void)
+void receiver_activity(activity_t *out)
 {
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    calibration_t snapshot = offsets;
-    mapping_t m = bank.clocks[PPS_SLOT];
-    xSemaphoreGive(bank_lock);
-    if (!fresh(m, esp_timer_get_time()))
-        m = (mapping_t){0};
-    save_clock(m, &snapshot);
-}
-
-// Persist peer identities independently of the radio's transient slot order.
-static void calibrate_slot(unsigned slot)
-{
-    mapping_t *m = bank.clocks + slot;
-    learner_t *l = bank.offsets + slot;
-    unsigned key = slot;
-    if (slot >= RADIO_SLOT) {
-        key = CLOCK_COUNT;
-        for (unsigned i = RADIO_SLOT; i < CLOCK_COUNT; i++) {
-            if (offsets.entries[i].peer == m->upstream) {
-                key = i;
-                break;
-            }
-            if (!offsets.entries[i].valid)
-                key = i;
-        }
-        if (key == CLOCK_COUNT)
-            key = slot;
-        if (l->value.peer != m->upstream)
-            *l = (learner_t){0};
-    } else if (offsets.baud != m->baud) {
-        offsets.baud = m->baud;
-        for (unsigned i = SAT_SLOT; i < IP_SLOT; i++) {
-            offsets.entries[i] = (offset_t){0};
-            bank.offsets[i] = (learner_t){0};
-        }
-    }
-    if (!l->value.valid && offsets.entries[key].peer == m->upstream)
-        l->value = offsets.entries[key];
-    learn_offset(&bank, slot, esp_timer_get_time(), settings.calibration);
-    if (l->value.valid)
-        offsets.entries[key] = l->value;
-}
-
-// Caller owns bank_lock. Keep only the selected value on the packet path.
-static void publish_selection(void)
-{
-    unsigned previous_mask = bank.live_mask;
-    maintain_clocks(&bank, esp_timer_get_time());
-    for (unsigned i = 0; i < CLOCK_COUNT; i++)
-        if ((previous_mask ^ bank.live_mask) & (1U << i))
-            observe(i, bank.live_mask & (1U << i) ? "acquired" : "lost",
-                    bank.now * 1000, 0, 0, bank.clocks[i].upstream);
-    mapping_t m = serving_clock(&bank, bank.selected);
-    if (((previous_mask ^ bank.live_mask) & (1U << bank.selected)) || m.source != last_source ||
-        m.upstream != last_peer || m.revision != last_revision || m.applied_ns != last_applied) {
-        last_applied = m.applied_ns;
-        last_source = m.source;
-        last_peer = m.upstream;
-        last_revision = m.revision;
-        generation++;
-    }
-    m.revision = generation;
     portENTER_CRITICAL(&guard);
-    cached_clock = m;
+    *out = activity;
     portEXIT_CRITICAL(&guard);
-}
-
-void clock_housekeeping(void)
-{
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    publish_selection();
-    xSemaphoreGive(bank_lock);
 }
 
 static void publish_local(void)
 {
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    if (bank.clocks[PPS_SLOT].revision != receiver.pulse_map.revision)
-        bank.ranked_at = 0;
-    if (receiver.pulse_map.tick > bank.clocks[PPS_SLOT].tick)
-        observe(PPS_SLOT, "pair", receiver.paired == (last_edge_ns + 500) / 1000 ?
-                last_edge_ns : receiver.paired * 1000, receiver.paired_epoch * NTP_NS, 0, 0);
-    bank.clocks[PPS_SLOT] = receiver.pulse_map;
-    unsigned updated = RTC_SLOT;
-    for (unsigned i = RTC_SLOT; i < IP_SLOT; i++) {
-        const mapping_t *m = &receiver.serial[i - RTC_SLOT].map;
-        if (bank.clocks[i].revision != m->revision)
-            bank.ranked_at = 0;
-        if (m->tick > bank.clocks[i].tick) {
-            updated = i;
-            int64_t start = m->tick - m->wire;
-            observe(i, "gga", start * 1000, (start + m->raw - settings.calibration) * 1000, 0, 0);
-        }
-        bank.clocks[i] = *m;
-        bank.clocks[i].baud = receiver.baud;
-    }
-    if (updated >= SAT_SLOT)
-        calibrate_slot(updated);
-    publish_selection();
-    xSemaphoreGive(bank_lock);
-}
-
-void remember_radio_reference(unsigned slot, int64_t edge)
-{
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    capture_ip_reference(&bank, slot, edge);
-    xSemaphoreGive(bank_lock);
-}
-
-void remote_time(unsigned slot, mapping_t m)
-{
-    if (slot < IP_SLOT || slot >= CLOCK_COUNT)
-        return;
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    if (bank.clocks[slot].upstream != m.upstream || bank.clocks[slot].revision != m.revision)
-        bank.ranked_at = 0;
-    if (bank.clocks[slot].upstream != m.upstream && (bank.live_mask & (1U << slot))) {
-        observe(slot, "lost", esp_timer_get_time() * 1000, 0, 0, bank.clocks[slot].upstream);
-        bank.live_mask &= ~(1U << slot);
-    }
-    bank.clocks[slot] = m;
-    if (m.source) {
-        observe(slot, slot == IP_SLOT ? "ntp" : "lora", m.event_ns, m.observation_ns, 0, m.upstream);
-        if (slot >= RADIO_SLOT)
-            calibrate_slot(slot);
-    }
-    publish_selection();
-    xSemaphoreGive(bank_lock);
-}
-
-mapping_t nmea_snapshot(void)
-{
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    mapping_t m = serving_clock(&bank, serial_slot(&bank));
-    xSemaphoreGive(bank_lock);
-    return m;
-}
-
-mapping_t gnss_snapshot(void)
-{
-    xSemaphoreTake(bank_lock, portMAX_DELAY);
-    mapping_t m = serving_clock(&bank, local_slot(&bank, esp_timer_get_time()));
-    xSemaphoreGive(bank_lock);
-    return m;
-}
-
-// Never feed the selected LoRa peer back into a broadcast. A V4 can
-// continue transmitting its own GNSS observations even if a peer wins.
-mapping_t broadcast_snapshot(void)
-{
-    mapping_t m = gnss_snapshot();
-    if (!strcmp(ntp_reference(&m, esp_timer_get_time()), "LCL")) {
-        xSemaphoreTake(bank_lock, portMAX_DELAY);
-        m = bank.clocks[IP_SLOT];
-        xSemaphoreGive(bank_lock);
-    }
-    return m;
-}
-
-mapping_t clock_snapshot(clock_bank_t *copy, activity_t *out)
-{
-    if (copy)
-        xSemaphoreTake(bank_lock, portMAX_DELAY);
-    portENTER_CRITICAL(&guard);
-    mapping_t m = cached_clock;
-    if (out)
-        *out = activity;
-    portEXIT_CRITICAL(&guard);
-    if (copy) {
-        *copy = bank;
-        copy->now = esp_timer_get_time();
-        xSemaphoreGive(bank_lock);
-    }
-    return m;
-}
-
-mapping_t receiver_status(activity_t *out)
-{
-    return clock_snapshot(NULL, out);
-}
-
-mapping_t snapshot(void)
-{
-    return clock_snapshot(NULL, NULL);
+    clock_local_update(&receiver);
 }
 
 static QueueHandle_t captures, radio_edges;
 static uint32_t per_us, anchor_count;
 static int64_t anchor_us;
-static bool aligned;
+static bool aligned, dio_enabled, channel_enabled;
 static mcpwm_cap_channel_handle_t channel, dio;
 static atomic_bool paused, asleep;
 static struct {
@@ -253,7 +67,8 @@ static int64_t edge_ns(uint32_t count)
 
 void discard_radio_edges(void)
 {
-    xQueueReset(radio_edges);
+    if (radio_edges)
+        xQueueReset(radio_edges);
 }
 
 int64_t radio_edge_ns(bool tx, bool done)
@@ -292,90 +107,129 @@ int64_t pps_event_ns(int64_t event)
     return interpolate_ns(a, b, utc, event);
 }
 
+static void stop_capture_channels(void)
+{
+    if (channel_enabled) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(mcpwm_capture_channel_disable(channel));
+        channel_enabled = false;
+    }
+    if (dio_enabled) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(mcpwm_capture_channel_disable(dio));
+        dio_enabled = false;
+    }
+    aligned = false;
+}
+
 static void align_capture(void)
 {
-    // Use DIO1 for the software latch even when no PPS receiver is fitted.
-    ESP_ERROR_CHECK(mcpwm_capture_channel_enable(dio));
+    // A missing capture peripheral must not prevent NMEA, IP or text LoRa.
+    if (!dio || !per_us)
+        return;
+    if (mcpwm_capture_channel_enable(dio) != ESP_OK)
+        goto failed;
+    dio_enabled = true;
     for (int attempt = 0; attempt < 3; attempt++) {
         discard_radio_edges();
         int64_t before = esp_timer_get_time();
-        ESP_ERROR_CHECK(mcpwm_capture_channel_trigger_soft_catch(dio));
+        if (mcpwm_capture_channel_trigger_soft_catch(dio) != ESP_OK)
+            break;
         int64_t after = esp_timer_get_time();
         if (!xQueueReceive(radio_edges, &anchor_count, pdMS_TO_TICKS(100)) || after - before > 100)
             continue;
         anchor_us = (before + after) / 2;
         receiver.alignment_variance = (after - before) * (after - before) / 12.;
+        receiver.capture_quantum_ns = (1000 + per_us - 1) / per_us;
         aligned = true;
         if (channel) {
             xQueueReset(captures);
-            ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
+            channel_enabled = mcpwm_capture_channel_enable(channel) == ESP_OK;
+            if (!channel_enabled)
+                ESP_LOGW("pps", "PPS capture unavailable; using serial time");
         }
         observations_rate(per_us);
         ESP_LOGI("pps", "capture %u ticks/us, alignment window %" PRId64 " us", (unsigned)per_us,
                  after - before);
         return;
     }
-    ESP_LOGW("pps", "hardware capture alignment failed");
+failed:
+    stop_capture_channels();
+    ESP_LOGW("pps", "hardware capture alignment failed; using serial/IP time");
 }
 
 void receiver_pause(bool pause)
 {
     if (pause) {
+        clock_service_pause();
         if (BOARD_GNSS) {
             paused = true;
             while (!asleep)
                 vTaskDelay(pdMS_TO_TICKS(20));
         }
-        if (aligned && channel)
-            ESP_ERROR_CHECK(mcpwm_capture_channel_disable(channel));
-        ESP_ERROR_CHECK(mcpwm_capture_channel_disable(dio));
-        aligned = false;
-        xSemaphoreTake(bank_lock, portMAX_DELAY);
-        for (unsigned i = 0; i < CLOCK_COUNT; i++)
-            if (bank.live_mask & (1U << i))
-                observe(i, "lost", esp_timer_get_time() * 1000, 0, 0, bank.clocks[i].upstream);
-        memset(&bank, 0, sizeof bank);
-        generation++;
-        publish_selection();
-        xSemaphoreGive(bank_lock);
+        navigation_pause();
+        stop_capture_channels();
         portENTER_CRITICAL(&guard);
         edges = 0;
         portEXIT_CRITICAL(&guard);
     } else {
         align_capture();
+        clock_service_resume();
         paused = false;
         while (asleep)
             vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
+// The DIO1 capture is optional; the radio also polls its GPIO level.
+// Keep partial initialization local and release failed driver objects.
 static void start_capture(void)
 {
     static StaticQueue_t storage[2];
     static uint32_t counts[2][8];
     captures = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts[0], &storage[0]);
     radio_edges = xQueueCreateStatic(8, sizeof(uint32_t), (uint8_t *)counts[1], &storage[1]);
-    ESP_ERROR_CHECK(captures && radio_edges ? ESP_OK : ESP_ERR_NO_MEM);
-    mcpwm_cap_timer_handle_t timer;
+    mcpwm_cap_timer_handle_t timer = NULL;
+    bool enabled = false;
+    uint32_t hz = 0;
     mcpwm_capture_timer_config_t cfg = {.group_id = 0, .clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT};
-    ESP_ERROR_CHECK(mcpwm_new_capture_timer(&cfg, &timer));
-    uint32_t hz;
-    ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(timer, &hz));
-    ESP_ERROR_CHECK(hz && hz % 1000000 == 0 ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
+    if (!captures || !radio_edges ||
+        mcpwm_new_capture_timer(&cfg, &timer) != ESP_OK ||
+        mcpwm_capture_timer_get_resolution(timer, &hz) != ESP_OK || !hz || hz % 1000000)
+        goto failed;
     per_us = hz / 1000000;
     mcpwm_capture_channel_config_t input = {.gpio_num = 14, .prescale = 1, .flags.pos_edge = true};
     mcpwm_capture_event_callbacks_t callbacks = {.on_cap = capture};
-    ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &dio));
-    ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(dio, &callbacks, radio_edges));
+    if (mcpwm_new_capture_channel(timer, &input, &dio) != ESP_OK ||
+        mcpwm_capture_channel_register_event_callbacks(dio, &callbacks, radio_edges) != ESP_OK)
+        goto failed;
     if (BOARD_GNSS && settings.pps) {
         input.gpio_num = 41;
-        ESP_ERROR_CHECK(mcpwm_new_capture_channel(timer, &input, &channel));
-        ESP_ERROR_CHECK(
-            mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, captures));
+        if (mcpwm_new_capture_channel(timer, &input, &channel) != ESP_OK ||
+            mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, captures) != ESP_OK) {
+            if (channel)
+                mcpwm_del_capture_channel(channel);
+            channel = NULL;
+            ESP_LOGW("pps", "PPS channel unavailable");
+        }
     }
-    ESP_ERROR_CHECK(mcpwm_capture_timer_enable(timer));
-    ESP_ERROR_CHECK(mcpwm_capture_timer_start(timer));
+    if (mcpwm_capture_timer_enable(timer) != ESP_OK)
+        goto failed;
+    enabled = true;
+    if (mcpwm_capture_timer_start(timer) != ESP_OK)
+        goto failed;
     align_capture();
+    return;
+failed:
+    if (channel)
+        mcpwm_del_capture_channel(channel);
+    if (dio)
+        mcpwm_del_capture_channel(dio);
+    if (enabled)
+        mcpwm_capture_timer_disable(timer);
+    if (timer)
+        mcpwm_del_capture_timer(timer);
+    dio = channel = NULL;
+    per_us = 0;
+    ESP_LOGW("pps", "capture setup failed; using serial/IP time");
 }
 
 static void drain_pps(void)
@@ -386,9 +240,7 @@ static void drain_pps(void)
         observe(PPS_SLOT, "pps", ns, 0, count, 0);
         int64_t t = (ns + 500) / 1000, now = esp_timer_get_time();
         if (now - t < 1500000 && t <= now + 100) {
-            pulse(&receiver, t);
-            if (receiver.edge == t)
-                last_edge_ns = ns;
+            pulse_ns(&receiver, ns);
         }
     }
 }
@@ -523,7 +375,7 @@ static void uart_task(void *arg)
     uint8_t bytes[512];
     char line[250];
     size_t used = 0;
-    int64_t logged = 0;
+    int64_t logged = 0, last_nmea = 0;
     bool ready = false;
 #if !CONFIG_ESP_CONSOLE_UART
     uart_vfs_dev_register();
@@ -561,6 +413,7 @@ static void uart_task(void *arg)
             uart_flush_input(UART_NUM_1);
             gpio_set_level(40, 1);
             deadline = esp_timer_get_time() + 3500000;
+            last_nmea = deadline - 3500000;
             asleep = false;
         }
         poll_gnss(ready, esp_timer_get_time());
@@ -576,6 +429,13 @@ static void uart_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (pending.nav.tick && now - pending.end > 1500000)
             finish_block();
+        if (ready && last_nmea && now - last_nmea > 10 * SECOND) {
+            ready = false;
+            used = 0;
+            memset(&pending, 0, sizeof pending);
+            deadline = now + 3500000;
+            note("NMEA lost; reacquiring UART");
+        }
         if (!ready && now >= deadline) {
             tune(next_baud(settings.baud, receiver.baud));
             deadline = now + 3500000;
@@ -608,6 +468,7 @@ static void uart_task(void *arg)
                 used = 0;
                 continue;
             }
+            last_nmea = now;
             if (!ready) {
                 ready = acquire();
                 deadline = esp_timer_get_time() + 3500000;
@@ -624,11 +485,13 @@ static void uart_task(void *arg)
                 publish_local();
             portENTER_CRITICAL(&guard);
             if (changed) {
-                if (receiver.pulse_map.pps_tick &&
+                if (receiver.pulse_map.pps_invalid)
+                    edges = 0;
+                if (!receiver.pulse_map.pps_invalid && receiver.pulse_map.pps_tick &&
                     receiver.pulse_map.tick == receiver.processed_tick &&
-                    receiver.paired == (last_edge_ns + 500) / 1000 &&
-                    (!edges || anchors[(edges - 1) % 4].local != last_edge_ns)) {
-                    anchors[edges % 4].local = last_edge_ns;
+                    receiver.paired_ns &&
+                    (!edges || anchors[(edges - 1) % 4].local != receiver.paired_ns)) {
+                    anchors[edges % 4].local = receiver.paired_ns;
                     anchors[edges % 4].utc = receiver.paired_epoch * 1000000000LL;
                     edges++;
                 }
@@ -651,9 +514,7 @@ static void uart_task(void *arg)
 }
 void receiver_start(void)
 {
-    restore_offsets(&offsets);
-    bank_lock = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(bank_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    clock_service_start();
     start_capture();
     if (!BOARD_GNSS)
         return;

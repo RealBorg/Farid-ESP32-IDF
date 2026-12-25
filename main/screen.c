@@ -110,7 +110,10 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
     double elapsed = number(o, "position_age_s");
     if (isfinite(elapsed))
         snprintf(v->right, sizeof v->right, "%.0fs", elapsed);
-    if (page >= NAV && page <= ECI && !isfinite(elapsed)) {
+    bool retained = cJSON_IsTrue(cJSON_GetObjectItem(o, "position_retained"));
+    if (!isfinite(elapsed) && retained)
+        snprintf(v->right, sizeof v->right, "LAST FIX");
+    if (page >= NAV && page <= ECI && !isfinite(elapsed) && !retained) {
         unavailable(v);
         return;
     }
@@ -219,7 +222,7 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         return;
     }
     case NAV_STAT: {
-        if (!isfinite(elapsed) && !(number(o, "satellites") > 0)) {
+        if (!isfinite(elapsed) && !retained && !(number(o, "satellites") > 0)) {
             unavailable(v);
             return;
         }

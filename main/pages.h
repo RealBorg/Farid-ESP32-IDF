@@ -13,6 +13,7 @@ void radio_data(cJSON *obj, bool stats);
 bool radio_send(const char *text, unsigned addr, unsigned net, int dbm);
 bool current_position(position_t *out);
 void tracks_init(void);
+void tracks_poll(void);
 bool tracks_save(void);
 void track_record(position_t nav, int64_t sec);
 void track_status(cJSON *o);

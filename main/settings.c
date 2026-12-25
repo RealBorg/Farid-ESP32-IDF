@@ -1,4 +1,5 @@
 #include "farid.h"
+#include "block.h"
 #include "esp_log.h"
 #include "cJSON.h"
 #include "lwip/inet.h"
@@ -17,6 +18,7 @@
 #define CLOCK_PATH "/tracks/clockstate.json"
 #endif
 #define KEY cJSON_GetObjectItemCaseSensitive
+#define POSITION_PATH "/tracks/position.json"
 
 #ifdef CONFIG_FARID_PPS
 #define DEFAULT_PPS 1
@@ -256,17 +258,30 @@ static const char *write_json(const char *path, const char *data)
     size_t n = strlen(data);
     if (!n || n > CONFIG_LIMIT)
         return "invalid JSON file size";
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    char temp[128];
+    int name = snprintf(temp, sizeof temp, "%s.tmp", path);
+    if (name < 0 || (size_t)name >= sizeof temp)
+        return "invalid checkpoint path";
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0)
         return errno == ENOSPC ? "LittleFS full" : "LittleFS open failed";
     ssize_t written = write(fd, data, n);
     int err = written < 0 ? errno : 0;
-    int rc = close(fd);
-    if (err == ENOSPC || (rc < 0 && errno == ENOSPC))
-        return "LittleFS full";
-    if (written != (ssize_t)n)
-        return "LittleFS incomplete write";
-    return rc == 0 ? NULL : "LittleFS close failed";
+    bool ok = written == (ssize_t)n && fsync(fd) == 0;
+    if (!ok && !err)
+        err = errno;
+    if (close(fd) != 0) {
+        ok = false;
+        err = errno;
+    }
+    // LittleFS commits the rename atomically; the existing checkpoint is
+    // left untouched until the replacement has been fully written.
+    if (ok && rename(temp, path) == 0)
+        return NULL;
+    if (ok)
+        err = errno;
+    unlink(temp);
+    return err == ENOSPC ? "LittleFS full" : "LittleFS checkpoint failed";
 }
 
 // Bound nesting before passing external input to the recursive cJSON parser.
@@ -387,4 +402,42 @@ void save_clock(mapping_t m, const calibration_t *offsets)
         persisted = *offsets;
     } else
         ESP_LOGW("state", "Checkpoint failed");
+}
+
+bool load_position(position_t *p, int64_t *epoch)
+{
+    char *data = read_json(POSITION_PATH);
+    cJSON *root = parse(data);
+    free(data);
+    cJSON *lat = KEY(root, "latitude"), *lon = KEY(root, "longitude"),
+          *alt = KEY(root, "altitude"), *utc = KEY(root, "utc");
+    bool valid = cJSON_IsNumber(lat) && cJSON_IsNumber(lon) &&
+                 fabs(lat->valuedouble) <= 90 && fabs(lon->valuedouble) <= 180 &&
+                 integer(utc, 0, 4102444800LL);
+    if (valid) {
+        *p = (position_t){.lat = lat->valuedouble, .lon = lon->valuedouble,
+                          .alt = cJSON_IsNumber(alt) && isfinite(alt->valuedouble) ? alt->valuedouble : NAN,
+                          .speed = NAN, .course = NAN, .quality = 1};
+        *epoch = (int64_t)utc->valuedouble;
+    }
+    cJSON_Delete(root);
+    return valid;
+}
+
+bool save_position(position_t p, int64_t epoch)
+{
+    if (!p.quality || !isfinite(p.lat) || !isfinite(p.lon) || !p.tick)
+        return true;
+    char data[160], altitude[32] = "null";
+    if (isfinite(p.alt))
+        snprintf(altitude, sizeof altitude, "%.3f", p.alt);
+    int n = snprintf(data, sizeof data,
+                     "{\"latitude\":%.8f,\"longitude\":%.8f,\"altitude\":%s,\"utc\":%lld}\n",
+                     p.lat, p.lon, altitude, (long long)epoch);
+    if (n <= 0 || (size_t)n >= sizeof data)
+        return false;
+    char *old = read_json(POSITION_PATH);
+    bool same = old && !strcmp(data, old);
+    free(old);
+    return same || write_json(POSITION_PATH, data) == NULL;
 }

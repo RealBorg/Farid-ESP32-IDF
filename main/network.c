@@ -1,7 +1,7 @@
 #include "policy.h"
 #include "clock_report.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include <stdatomic.h>
 #include "farid.h"
 #include "observations.h"
@@ -112,7 +112,8 @@ static atomic_int active, policy;
 static bool auto_stopped;
 static atomic_int distance = -1;
 static bool connected, connecting;
-static SemaphoreHandle_t switched;
+static atomic_bool network_ready;
+typedef struct { enum link_mode mode; QueueHandle_t reply; } link_request_t;
 static esp_netif_t *ap;
 
 enum link_mode network_mode(void)
@@ -133,18 +134,27 @@ bool wifi_enabled(void)
     return active != LINK_OFF;
 }
 
-// Menu requests are serialized on the IDF event loop with driver callbacks.
-// The OLED task is the sole requester, including suspend and resume.
+// Each caller owns its completion mailbox. The event loop is the sole
+// owner of the transitions; concurrent OLED/USB requests cannot steal ACKs.
 bool network_select(enum link_mode mode)
 {
-    if (!switched)
+    if (!network_ready)
         return mode == LINK_OFF;
     if (mode == LINK_AP && !ap_available())
         return false;
-    if (esp_event_post(HOME_EVENT, 1, &mode, sizeof mode, pdMS_TO_TICKS(500)) != ESP_OK)
+    StaticQueue_t storage;
+    bool result;
+    QueueHandle_t reply = xQueueCreateStatic(1, sizeof result, (uint8_t *)&result, &storage);
+    link_request_t request = {mode, reply};
+    if (esp_event_post(HOME_EVENT, 1, &request, sizeof request, pdMS_TO_TICKS(500)) != ESP_OK) {
+        vQueueDelete(reply);
         return false;
-    xSemaphoreTake(switched, portMAX_DELAY);
-    return policy == (int)mode && (mode == LINK_AUTO || active == (int)mode);
+    }
+    // Accepted requests must finish before the stack-owned reply is destroyed.
+    bool ok = false;
+    xQueueReceive(reply, &ok, portMAX_DELAY);
+    vQueueDelete(reply);
+    return ok;
 }
 
 static bool switch_to(enum link_mode mode)
@@ -195,13 +205,14 @@ void network_poll(void)
 static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == HOME_EVENT && id == 1) {
-        enum link_mode next = *(enum link_mode *)data;
+        link_request_t request = *(link_request_t *)data;
+        enum link_mode next = request.mode;
         if (next == LINK_OFF)
             auto_stopped = policy == LINK_AUTO && active == LINK_OFF;
         enum link_mode desired = next == LINK_AUTO ? (auto_stopped ? LINK_OFF : LINK_STA) : next;
         bool ok = switch_to(desired);
         policy = ok ? (int)next : active;
-        xSemaphoreGive(switched);
+        xQueueSend(request.reply, &ok, 0);
         return;
     }
     if (active == LINK_AP) {
@@ -264,8 +275,6 @@ void network_start(void)
         if (settings.dns.ip.u_addr.ip4.addr)
             ESP_ERROR_CHECK(esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &settings.dns));
     }
-    switched = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(switched ? ESP_OK : ESP_ERR_NO_MEM);
     if (settings.address.ip.addr && strlen(settings.password) >= 8) {
         // The device keeps its station address. Only clients obtain leases.
         ap = esp_netif_create_default_wifi_ap();
@@ -285,6 +294,7 @@ void network_start(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, events, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(HOME_EVENT, 0, events, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(HOME_EVENT, 1, events, NULL));
+    network_ready = true;
     ip_client_start();
     if (!network_select(LINK_AUTO))
         note("Wi-Fi start failed");
