@@ -109,6 +109,7 @@ void reboot_request(void (*accepted)(void))
     load_settings();
     assert(settings.baud == 115200 && settings.lora_channel == 18);
     assert(settings.home_set && settings.home_latitude == 48.2 && settings.home_longitude == -16.3);
+    assert(settings.lora_rx && !settings.lora_tx);
     assert(settings.ntp_broadcast == 16 && settings.ntp_listen);
     assert(!strcmp(settings.ntp_server, "ntp.example.org"));
     assert(writes == 3);

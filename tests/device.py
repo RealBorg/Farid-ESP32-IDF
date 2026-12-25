@@ -41,6 +41,11 @@ for page in pages + ["gnss"]:
         assert len(data["version"]) == 20 and data["version"].endswith("Z")
     if page == "sys_log":
         assert len(data["events"]) <= 7
+    if page == "nav":
+        assert set(data) == set(("source latitude longitude altitude velocity course time fix "
+                                  "fix_time satellites satellites_received satellites_used "
+                                  "hdop pdop vdop").split())
+        assert data["source"] == "NMEA" and data["fix"] in ("NONE", "2D", "3D")
     if page == "nav_track":
         assert 0 <= data["unsaved"] == data["points"] <= 1440
         assert data["mounted"]
@@ -65,15 +70,15 @@ for page in pages + ["gnss"]:
         assert signals == sorted(signals, reverse=True)
         assert all(isinstance(s["used"], bool) for s in data["satellites"])
     if page == "time_stat":
-        assert set(data["clocks"]) == {"gnss","pps","nmea","lora","ntp"}
-        assert data["selected_clock"] in ("none","pps","nmea","lora","ntp")
+        assert set(data["clocks"]) == {"NMEA_RTC","NMEA_SAT","NMEA_2D","NMEA_3D","NMEA_PPS","lora","ntp"}
+        assert data["selected_clock"] in {*data["clocks"], "none"}
         assert isinstance(data["lora_peers"],dict)
         assert data["reference_id"] in ("PPS", "NMEA", "LCL", "LoRa", "NTP")
         assert data["pps_age_us"] >= -1 and data["nmea_baseline_us"] >= 0
         assert data["rate_walk_ppm2_s"] >= 0
         assert data["comparison_tick_us"] >= data["selection_tick_us"]
         assert "nmea_minus_pps" in data["comparisons_ns"]
-        assert data["pps_input_sigma_ns"] in (None, 10, 1000000, 10000000)
+        assert data["pps_input_sigma_ns"] in (None, 10)
         assert abs(data["nmea_correction_us"]) < 250000
         print({k: data[k] for k in ("source", "gps_baud", "precision", "dispersion_us")})
 for path in ("nav_track.csv", "track.csv"):

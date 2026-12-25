@@ -192,10 +192,9 @@ const char *clock_kind(const mapping_t *m)
 {
     if (!m->source)
         return "none";
-    return m->source == RADIO_TIME ? "lora"
-           : m->source == IP_TIME  ? "ntp"
-           : m->source == PPS      ? "pps"
-                                   : "nmea";
+    static const char *names[] = {"none", "NMEA_RTC", "NMEA_SAT", "NMEA_2D", "NMEA_3D",
+                                  "NMEA_PPS", "lora", "ntp"};
+    return names[m->source];
 }
 
 uint64_t root_distance_us(const mapping_t *m, int64_t tick)
@@ -238,15 +237,23 @@ void select_clocks(clock_bank_t *bank, int64_t now)
         bank->radio = bank->selected;
 }
 
-// Local-only consumers include navigation and the LoRa transmitter.
+// Exclusive classes: the newest serial sample identifies the current class.
+unsigned serial_slot(const clock_bank_t *b)
+{
+    unsigned slot = RTC_SLOT;
+    for (unsigned i = SAT_SLOT; i < IP_SLOT; i++)
+        if (b->clocks[i].tick > b->clocks[slot].tick)
+            slot = i;
+    return slot;
+}
+
 unsigned local_slot(const clock_bank_t *b, int64_t now)
 {
-    const mapping_t *p = &b->clocks[PPS_SLOT], *s = &b->clocks[NMEA_SLOT];
+    unsigned slot = serial_slot(b);
+    const mapping_t *p = &b->clocks[PPS_SLOT];
     if (fresh(*p, now))
         return PPS_SLOT;
-    if (fresh(*s, now))
-        return NMEA_SLOT;
-    return p->tick > s->tick ? PPS_SLOT : NMEA_SLOT;
+    return slot;
 }
 
 // Only serve the aligned copy. Raw observations and the independent
@@ -254,7 +261,7 @@ unsigned local_slot(const clock_bank_t *b, int64_t now)
 mapping_t serving_clock(const clock_bank_t *b, unsigned slot)
 {
     mapping_t m = b->clocks[slot];
-    if (slot == NMEA_SLOT && b->nmea_correction_us) {
+    if (slot == b->correction_slot && slot >= SAT_SLOT && slot < IP_SLOT && b->nmea_correction_us) {
         m.utc += b->nmea_correction_us;
         m.reference_utc += b->nmea_correction_us;
     }
@@ -268,20 +275,25 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
     for (unsigned i = 0; i < CLOCK_COUNT; i++)
         if (fresh(b->clocks[i], now))
             mask |= 1U << i;
-    const mapping_t *p = &b->clocks[PPS_SLOT], *s = &b->clocks[NMEA_SLOT];
+    unsigned serial = serial_slot(b);
+    const mapping_t *p = &b->clocks[PPS_SLOT], *s = &b->clocks[serial];
     unsigned old = b->selected;
-    bool new_serial = s->revision != b->serial_revision;
+    bool changed = serial != b->correction_slot;
+    bool new_serial = !changed && s->revision != b->serial_revision;
+    if (changed)
+        b->nmea_correction_us = 0;
+    b->correction_slot = serial;
     if (!b->ranked_at || p->pps_input_ns != b->pulse_sigma_ns ||
         now - b->ranked_at >= 60 * SECOND || mask != b->live_mask ||
-        (!mask && !b->clocks[b->selected].source && b->clocks[NMEA_SLOT].source))
+        (!mask && !b->clocks[b->selected].source && b->clocks[serial].source))
         select_clocks(b, now);
     // With no reference, coast on the incumbent instead of jumping to
     // an unrelated stale mapping merely because it has a newer tick.
     if (!mask && b->clocks[old].source)
         b->selected = old;
     bool loss = (b->live_mask & (1U << PPS_SLOT)) && !(mask & (1U << PPS_SLOT));
-    bool handoff = old == PPS_SLOT && b->selected == NMEA_SLOT;
-    if (new_serial || (fresh(*p, now) && b->selected != NMEA_SLOT))
+    bool handoff = old == PPS_SLOT && b->selected == serial;
+    if (new_serial || (fresh(*p, now) && b->selected != serial))
         b->nmea_correction_us = 0;
     // Align once at handoff, then freeze. Never bridge an epoch slip,
     // a stale PPS anchor, or a discontinuity of the serial clock.

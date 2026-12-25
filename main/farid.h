@@ -50,4 +50,5 @@ int64_t radio_edge_ns(void);
 int64_t pps_event_ns(int64_t event);
 uint32_t local_address(void);
 bool station_ready(void);
+const char *ip_client_status(void);
 void ip_client_start(void);

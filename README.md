@@ -68,7 +68,7 @@ they may contain credentials. The new build uses `partitions.csv`. The app
 and system NVS retain their offsets. The LittleFS partition `tracks` now
 starts at 0x187000 and includes the former 48 KiB of configuration and state
 space. Its total size is 12 MiB plus 48 KiB.
-The FARID menu controls initial uncertainty, unprovisioned PPS capture and HTTP LoRa TX.
+The FARID menu controls initial uncertainty and unprovisioned PPS capture.
 The component manager downloads joltwallet/littlefs 1.20.2 on the first build.
 
 For the first upgrade use `idf.py flash` to install the new partition table.
@@ -145,8 +145,7 @@ the command. Only one program should use the port at a time.
   checks settings before replacing the file. Reboot to apply. Keep private
   copies outside version control. Anyone with USB access can read the PSK.
   Credentials are plaintext on flash. HTTP has no config file endpoint.
-- USB sends use the configured LoRa profile independently of the HTTP form
-  switch. Success means queued. Messages take 1–249 UTF-8 bytes.
+- USB sends use the configured LoRa profile and require `lora.tx=1`. Success means queued. Messages take 1–249 UTF-8 bytes.
 - Reboot and deep sleep flush pending points if the **running** autosave
   interval is nonzero. Otherwise save manually first. Press the button to wake.
 - Include `net`, `gnss`, `lora` and `tracking`. Set `net.ssid` and `net.psk`
@@ -265,7 +264,7 @@ board. It keeps 192.168.1.106 and serves DHCP to clients on the same subnet.
 Leave Android on DHCP. Join the saved network if it does not reconnect,
 and accept staying connected without Internet if prompted. Open
 `http://192.168.1.106/lora_send` in either location. For HTTP transmission
-enable `CONFIG_FARID_LORA_TX` in menuconfig before building. Choose ENABLE
+set `lora.tx` to 1 in config.json, upload and reboot. Choose ENABLE
 WIFI STA to return to the home network.
 
 Release USER after choosing either sleep action. Press USER again to wake.
@@ -297,6 +296,35 @@ VDOP are dimensionless. Missing data appears as two dashes. NAV SKY works withou
 and shows ID, azimuth, elevation and signal-to-noise ratio, strongest first.
 An asterisk marks satellites listed in GSA for the corresponding constellation.
 The sky expires three seconds after the last block.
+
+### Stable navigation API v1 — GET /nav.json
+
+The public JSON contract is independent of OLED and web display fields.
+All 15 keys are present on every successful response. Consumers can rely
+on these names, meanings and types. Breaking changes require a new version.
+This replaces the experimental `altitude_m`, `km_h` and `clock` representation.
+
+| Key | JSON type | Meaning |
+| --- | --- | --- |
+| source | string | Position provider, currently `NMEA` |
+| latitude, longitude | number or null | Decimal degrees, south and west negative |
+| altitude | number or null | GGA height above mean sea level in metres |
+| velocity | number or null | Horizontal speed in metres per second |
+| course | number or null | Degrees clockwise from true north |
+| time | integer or null | Current server clock, Unix UTC seconds |
+| fix | string | Current solution, `NONE`, `2D` or `3D` |
+| fix_time | integer or null | Unix UTC seconds from the position block |
+| satellites | integer | Distinct visible satellites in GSV |
+| satellites_received | integer | Visible satellites with positive SNR |
+| satellites_used | integer | GGA count used by the current solution |
+| hdop, pdop, vdop | number or null | Horizontal, position and vertical dilution of precision |
+
+A fix expires after three seconds or on a block without a valid solution.
+Coordinates, altitude, speed, course and fix_time describe the last valid
+position, even during loss of fix. Missing measurements are null. With no
+fix, satellites_used is zero and DOP values are null. The visible and
+received counts expire with the block. Check `/time_stat.json` for time
+synchronization. An undated position has a null fix_time.
 
 UART1 runs in a dedicated task using select() and raw 8N1 driver reads.
 The task publishes a snapshot at GPTXT. A new GNGGA or 1.5 s of silence
@@ -369,6 +397,8 @@ sets the two intervals as described above.
 
 | Key | Values | Default |
 | --- | --- | --- |
+| lora.rx | 1 enables radio reception, 0 disables | 1 |
+| lora.tx | 1 allows HTTP, USB, menu, beacon and timing transmissions, 0 blocks all | 0 |
 | lora.beacon | Seconds between automatic attempts, 0 disables | 0 |
 | lora.channel | 0–80, frequency in MHz equals 850 plus channel | 18 |
 | lora.bw | 0, 1, 2 for 125, 250, 500 kHz | 0 |
@@ -388,8 +418,10 @@ The UTF-8 payload uses the existing address/network header and CRLF terminator.
 Attempts without a recent fix and dated clock, or during transmission, are skipped.
 
 `/lora` shows recent messages. `/lora_stat` shows the radio profile and counters.
-The optional `CONFIG_FARID_LORA_TX` gate applies only to the HTTP form
-`/lora_send`. Enabling it lets anyone on the LAN submit plaintext messages.
+Set `lora.tx` explicitly when upgrading a broadcaster. Enabling it lets
+anyone on the LAN submit plaintext messages via `/lora_send`. Check the
+beacon interval too. With both flags zero the radio is held in reset.
+RX-only and TX-only operation are supported. Reboot after uploading.
 The form starts with the JSON values and retains its previous per-send overrides.
 
 ## NTP clients and broadcasts
@@ -403,7 +435,7 @@ to work. All three are disabled when omitted.
 | `lora.ntp_broadcast` | UTC interval in seconds, 1–3600, zero disables transmission |
 | `lora.ntp_listen` | 1 to accept interleaved broadcasts on this network ID, 0 to ignore |
 
-For an initial pair, set `lora.ntp_broadcast` to 16 on .106 and
+For an initial pair, set `lora.tx` to 1 and `lora.ntp_broadcast` to 16 on .106 and
 `lora.ntp_listen` to 1 on .101. Keep channel, bandwidth, spreading factor,
 coding rate and network ID identical. Set the normal location beacon interval
 to zero during timing tests. Check antenna, power and aggregate airtime
@@ -428,10 +460,19 @@ pairs that with the previous RxDone edge for that source. Initial acquisition
 takes two matching frames. Missing, duplicate or unpaired frames do not
 discipline the clock. Each of up to eight broadcasters has an independent
 Kalman filter and expires two advertised poll periods after reception.
-Set both `lora.ntp_listen` to 1 and `lora.ntp_broadcast` to 16 on .104–.107
+With `lora.rx` and `lora.tx` enabled, set `lora.ntp_listen` to 1 and `lora.ntp_broadcast` to 16 on .104–.107
 to observe the other three boards. Each board broadcasts its own live GNSS
 clock even if UDP selects a peer. If GNSS expires, only a live IP clock can
 take its place on transmit.
+
+Numeric IPv4 addresses bypass name resolution. On the same subnet, the
+station needs neither DNS nor a default gateway. Check `ntp_client_status`
+on `/time_stat.json` for the latest poll result. A clock remains null until
+an accepted sample. `waiting_for_sta` requires a connected station.
+`reference_loop` means the upstream advertises this board as its reference.
+Choose an independent upstream or configure that server to exclude this
+board from source selection. A loop or unsynchronized upstream withdraws
+an existing estimate. A timeout alone allows it to coast until expiry.
 
 The UDP client runs independently in STA mode every 64 seconds. It resolves
 one IPv4 upstream, sends mode 3 to port 123 and accepts a matching 48-byte
@@ -477,12 +518,13 @@ curl http://192.168.1.106/time_stat.json
 | Serial code | HTTP source | Meaning |
 | --- | --- | --- |
 | 0 | WAIT | No matched GGA and date yet |
-| 1 | NMEA | Date and time available, no recent signal or fix |
-| 2 | NMEA SAT | A positive GSV signal was seen in this block, no fix required |
-| 3 | GNSS FIX | GGA reports fix quality 1–5 |
-| 4 | PPS | Three consecutive plausible GGA and hardware pulse pairs |
-| 5 | LoRa | Interleaved LoRa broadcast client |
-| 6 | NTP | IPv4 unicast client |
+| 1 | NMEA_RTC | Dated GGA without a fix or positive GSV signal, unsynchronized |
+| 2 | NMEA_SAT | Positive GSV SNR without a qualified fix |
+| 3 | NMEA_2D | Valid GGA and 2D GSA |
+| 4 | NMEA_3D | Valid GGA and 3D GSA |
+| 5 | NMEA_PPS | Three consecutive plausible 3D timestamps paired with hardware pulses |
+| 6 | LoRa | Interleaved LoRa broadcast client |
+| 7 | NTP | IPv4 unicast client |
 | — | HOLDOVER | Coasting since PPS, or no matched timing observation for over two seconds |
 
 Valid mode-3 IPv4 NTPv3/v4 requests receive replies throughout acquisition
@@ -492,7 +534,7 @@ Check `reference_id`, `synchronized` and `dispersion_us` on /time_stat.json.
 | Reference | Selection and dispersion |
 | --- | --- |
 | PPS | A locked observation within two seconds. Uses PPS phase, rate and oscillator wander. |
-| NMEA | A matched observation within two seconds with positive GSV SNR in that block. The oscillator estimate is capped by the serial path error when usable. |
+| NMEA | A current SAT, 2D or 3D observation within two seconds. The oscillator estimate is capped by the serial path error when usable. |
 | LoRa / NTP | Active secondary reference. Wire reference ID is the upstream IPv4 address. |
 | LCL | No current reference. Oscillator uncertainty grows with time. LI=3 and stratum 16 mark the reply unsynchronized. |
 
@@ -571,23 +613,16 @@ times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
 
 ## Independent PPS and NMEA clocks
 
-The hardware timer runs freely. Each dated GGA block can produce two
-observations with the same calendar label. Three consecutive plausible
-pulse pairs establish the PPS mapping. A positive GSV signal qualifies
-the serial mapping independently. Each estimator owns its phase, rate and
-uncertainty. Source selection switches whole mappings without feeding one
-filter into another. Changes of reference invalidate interleaved history.
+Every dated GGA block updates exactly one serial clock. A valid position
+and the highest GSA dimension take precedence over GSV signal evidence.
+Each class retains its own phase window, frequency fit, sample count and
+uncertainty when the receiver changes class. Only the current class is
+eligible for synchronized service. RTC is diagnostic and always unsynchronized.
 
-The receiver classifies each dated block using its highest GNGSA dimension,
-GGA fix validity and GSV signal evidence. These provisional one-sigma inputs
-are assumptions for testing. They cannot establish actual pulse accuracy.
-
-| Evidence | Assumed PPS sigma |
-|---|---:|
-| No qualifying fix or positive GSV signal | Unknown, ignore pulse and withdraw PPS |
-| Positive GSV SNR without a qualifying fix | 10 ms |
-| Valid GGA and 2D GSA | 1 ms |
-| Valid GGA and 3D GSA | 10 ns |
+With GPIO41 enabled, a 3D block can also date a pulse. Three consecutive
+valid associations establish NMEA_PPS. Losing the 3D qualification or
+missing the pulse immediately withdraws that reference. The provisional
+10 ns receiver sigma is a modeling assumption, not measured accuracy.
 
 The filter adds receiver variance to edge noise. Capture rounding and
 alignment contribute additional uncertainty. NTP dispersion retains at
@@ -624,7 +659,7 @@ changes, correlated delays and bad UTC labels can exceed them.
 
 ### NMEA frequency baseline
 
-The NMEA clock measures long-term mean frequency with a constant-rate
+Each NMEA serial class measures long-term mean frequency with a constant-rate
 Kalman fit. It uses constant memory. A fixed serial delay shifts phase and
 cancels from the slope. The manual offset and restored delay stay fixed
 throughout the run. New PPS calibration measurements go to the checkpoint
@@ -652,11 +687,13 @@ curl -fsS http://192.168.1.106/time_stat.json | jq '{selected_clock, comparisons
 All mappings are projected to the same `comparison_tick_us` before HTTP
 transmission. `clocks.lora` represents the preferred radio peer.
 `lora_peers` contains individual records keyed by IPv4. Unobserved clocks
-and comparisons involving expired clocks are null. Positive A minus B means
+and comparisons involving expired clocks are null except for serial
+`minus_selected_ns`, which also projects inactive fits for transition analysis.
+Check their age before interpreting these differences. Positive A minus B means
 A reads later. The following fields are available for each clock.
 
 - `utc_s` and fractional `utc_ns` give the projected time. `offset_us` is UTC
-  minus time since boot. `minus_selected_ns` and `minus_gnss_ns` are signed.
+  minus time since boot. `minus_selected_ns` and `minus_pps_ns` are signed.
 - `phase_correction_ns` and `frequency_adjustment_ppb` describe the latest
   update. `frequency_ppb` is the resulting rate correction. `phase_sigma_ns`
   and `frequency_sigma_ppb` describe modeled uncertainty. Use
@@ -672,14 +709,14 @@ A reads later. The following fields are available for each clock.
   PPS sample or null. `nmea_correction_us` is the signed adjustment to the
   served serial copy. The top-level UTC includes the adjustment when NMEA
   wins. Per-clock UTC and pairwise differences retain the original fits.
-- `clocks.pps` and `clocks.nmea` expose both references continuously.
-  `clocks.gnss` remains a compatibility alias for the local reference.
-  `selected_clock` identifies `pps`, `nmea`, `lora`, `ntp` or `none`.
-  Check `synchronized` for current validity.
-- `comparisons_ns.nmea_minus_pps` measures the signed phase difference.
+- `clocks` has seven keys: `NMEA_RTC`, `NMEA_SAT`, `NMEA_2D`, `NMEA_3D`,
+  `NMEA_PPS`, `lora` and `ntp`. The old aggregate GNSS entry is removed.
+  `selected_clock` identifies one of these or `none`. Each populated entry
+  includes `baseline_us` and `last_step_us`. Check `synchronized` for validity.
+- `comparisons_ns.nmea_minus_pps` compares the current serial class with PPS.
   LoRa and IP each have separate comparisons to both local clocks.
 - `selection_tick_us` records the most recent ranking. `nmea_baseline_us`
-  spans the serial fit. `pps_age_us` is -1 until lock. `rate_walk_ppm2_s`
+  spans the latest serial class. `pps_age_us` is -1 until lock. `rate_walk_ppm2_s`
   is the PPS estimate of q. The previous mixed-filter handoff fields
   have been retired.
 - `fit_ppb` and `fit_sigma_ppb` retain fractional ppb for analysis.

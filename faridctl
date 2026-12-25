@@ -109,7 +109,7 @@ def check_config(data):
         "net": dict(ssid=32, psk=64, ip=15, netmask=15, gateway=15, dns=15, ntp_server=127),
         "home": dict(latitude=(-90, 90), longitude=(-180, 180)),
         "gnss": dict(baud=(4800, 115200), pps=(0, 1), calibration_us=(-250000, 250000)),
-        "lora": dict(channel=(0, 80), bw=(0, 2), sf=(7, 12), cr=(1, 4), pwr=(10, 22),
+        "lora": dict(rx=(0, 1), tx=(0, 1), channel=(0, 80), bw=(0, 2), sf=(7, 12), cr=(1, 4), pwr=(10, 22),
                      netid=(0, 255), addr=(0, 65535), beacon=(0, 4294967295),
                      ntp_broadcast=(0, 3600), ntp_listen=(0, 1)),
         "tracking": dict(autosave=(0, 4294967295)),

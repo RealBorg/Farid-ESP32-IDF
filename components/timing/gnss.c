@@ -41,19 +41,21 @@ void pulse(receiver_t *r, int64_t t)
 static void pair_time(receiver_t *r)
 {
     if (!r->date || !r->gga_tick || r->date % 86400 != r->tod ||
-        llabs(r->date_tick - r->gga_tick) > 2500000)
+        r->date_tick < r->gga_tick || r->date_tick - r->gga_tick > 2500000)
         return;
     int64_t tick = r->gga_tick;
     // RMC and ZDA can both match a coasting block with an unchanged anchor.
     if (tick <= r->processed_tick)
         return;
     r->processed_tick = tick;
+    r->processed_epoch = r->date;
     bool signal = r->signal >= tick && r->signal - tick <= 2500000;
-    source_t src = r->fixed ? FIX : signal ? SIGNAL : COARSE;
-    // Treat solution quality as a provisional noise model, not proof of
-    // UTC validity. A stale GSA cannot qualify a later block.
     unsigned fix = r->fixed ? r->dimension : 0;
-    r->pps_input_ns = fix == 3 ? 10 : fix == 2 ? 1000000 : signal ? 10000000 : 0;
+    source_t src = fix == 3 ? FIX : fix == 2 ? FIX2 : signal ? SIGNAL : COARSE;
+    // A previous class retains its fit, but cannot keep serving stale quality.
+    for (unsigned i = 0; i < PPS - COARSE; i++)
+        r->serial[i].map.satellite = false;
+    r->pps_input_ns = fix == 3 ? 10 : 0;
     if (!r->pps_input_ns)
         r->pulse_map.pps_invalid = true;
     int64_t utc = r->date * SECOND + r->frac + r->wire + r->serial_delay + r->calibration;
@@ -63,7 +65,7 @@ static void pair_time(receiver_t *r)
     if (edge && r->pps_input_ns && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
         llabs(extra) <= 250000) {
         int64_t dt = edge - r->paired;
-        if (r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
+        if (r->pulse_map.pairs && r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {
             if (r->pulse_map.pairs < 3)
                 r->pulse_map.pairs++;
         } else
@@ -72,17 +74,14 @@ static void pair_time(receiver_t *r)
         r->paired = edge;
         if (r->pulse_map.pairs == 3) {
             int64_t corr = lag * r->pulse_map.ppb / 1000000000;
-            if (fix == 3)
-                calibrate(r, extra + corr, tick);
+            calibrate(r, extra + corr, tick);
             discipline(r, r->date * SECOND + lag + corr, tick, PPS);
         }
-    } else
+    } else {
         r->pulse_map.pairs = 0;
-    r->nmea_map.satellite = signal;
-    // A dated GGA can feed both estimators. GSV evidence gates only
-    // the serial observations. Retain the last anchor over signal loss.
-    if (signal || !r->nmea_map.source)
-        discipline(r, utc, tick, signal ? src : COARSE);
+        r->pulse_map.pps_invalid = true;
+    }
+    discipline(r, utc, tick, src);
 }
 static int hexval(char c)
 {

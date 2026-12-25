@@ -18,37 +18,63 @@ static bool feed(receiver_t *r, const char *s, int64_t t)
 static void acquisition(void)
 {
     receiver_t r = {.bias = 45000};
-    assert(!fresh(r.nmea_map, 0));
+    assert(!fresh(r.serial[COARSE - COARSE].map, 0));
     assert(!feed(&r, "GNZDA,000000,31,02,2026", 1));
     assert(!feed(&r, "GNRMC,000000,V,,,,,,,290225,,,N", 1));
     assert(!sentence(&r, "$GPGSV,1,1,01,01,44,132,27,1*00",
                      strlen("$GPGSV,1,1,01,01,44,132,27,1*00"), 1));
     assert(feed(&r, "GNRMC,000000,V,,,,,,,010120,,,N", 1000));
     assert(feed(&r, "GNGGA,000001.000,,,,,0,00,99.9,,,,,,", 2000));
-    assert(!r.nmea_map.source);
+    assert(!r.serial[COARSE - COARSE].map.source);
     assert(feed(&r, "GNRMC,000001,V,,,,,,,010120,,,N", 3000));
-    assert(r.nmea_map.source == COARSE && !fresh(r.nmea_map, 3000));
+    assert(r.serial[COARSE - COARSE].map.source == COARSE && !fresh(r.serial[COARSE - COARSE].map, 3000));
     assert(feed(&r, "GNGGA,000002.000,,,,,0,00,99.9,,,,,,", 1002000));
     assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", 1002500));
     assert(feed(&r, "GNZDA,000002,01,01,2020", 1003000));
-    assert(r.nmea_map.source == SIGNAL && r.nmea_map.wire == 43750);
-    assert(r.nmea_map.utc == 1577836802LL * SECOND + 43750);
-    assert(fresh(r.nmea_map, 3002000) && !fresh(r.nmea_map, 3002001));
+    assert(r.serial[SIGNAL - COARSE].map.source == SIGNAL && r.serial[SIGNAL - COARSE].map.wire == 43750);
+    assert(r.serial[SIGNAL - COARSE].map.utc == 1577836802LL * SECOND + 43750);
+    assert(fresh(r.serial[SIGNAL - COARSE].map, 3002000) && !fresh(r.serial[SIGNAL - COARSE].map, 3002001));
     assert(feed(&r, "GNGGA,000003.000,,,,,1,05,1.0,,,,,,", 2002000));
     assert(feed(&r, "GPGSV,1,1,01,01,44,132,,1", 2002500));
     assert(feed(&r, "GNZDA,000003,01,01,2020", 2003000));
-    assert(!strcmp(ntp_reference(&r.nmea_map, 2003000), "LCL") && r.nmea_map.tick == 1002000);
+    assert(!strcmp(ntp_reference(&r.serial[COARSE - COARSE].map, 2003000), "LCL") && r.serial[COARSE - COARSE].map.tick == 2002000);
     assert(feed(&r, "GNGGA,000019.000,,,,,0,00,99.9,,,,,,", 18002000));
     assert(feed(&r, "GNZDA,000019,01,01,2020", 18003000));
-    assert(!fresh(r.nmea_map, 18004000));
+    assert(!fresh(r.serial[COARSE - COARSE].map, 18004000));
 }
+static void serial_classes(void)
+{
+    receiver_t r = {.baud = 115200, .bias = 45000};
+    for (int i = 1; i <= 8; i++) {
+        char line[128];
+        int k = (i - 1) % 4;
+        int64_t tick = i * SECOND + 20000;
+        snprintf(line, sizeof line, "GNGGA,0000%02d.000,4800,N,01600,E,%d,08,1.0,12,M,,M,,", i, k >= 2);
+        assert(feed(&r, line, tick));
+        if (k >= 2) {
+            snprintf(line, sizeof line, "GNGSA,A,%d,12,13,19,24,32,,,,,,,,2.0,1.2,1.6,1", k);
+            assert(feed(&r, line, tick + 1000));
+        }
+        if (k)
+            assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", tick + 2000));
+        snprintf(line, sizeof line, "GNZDA,0000%02d,29,02,2024", i);
+        assert(feed(&r, line, tick + 3000));
+        for (int j = 0; j < 4; j++) {
+            mapping_t m = r.serial[j].map;
+            assert(fresh(m, tick) == (j == k && k != 0));
+            if (i == 8)
+                assert(m.samples == 2 && m.baseline_us == 4 * SECOND);
+        }
+    }
+}
+
 static void configured_uart(void)
 {
     receiver_t r = {.baud = 115200, .calibration = -1200};
     assert(feed(&r, "GNGGA,000002.000,,,,,0,00,99.9,,,,,,", 1002000));
     assert(feed(&r, "GNZDA,000002,01,01,2020", 1003000));
-    assert(r.nmea_map.wire == 3645);
-    assert(r.nmea_map.utc == 1577836802LL * SECOND + 3645 - 1200);
+    assert(r.serial[COARSE - COARSE].map.wire == 3645);
+    assert(r.serial[COARSE - COARSE].map.utc == 1577836802LL * SECOND + 3645 - 1200);
 }
 static void lock(void)
 {
@@ -88,13 +114,13 @@ static void concurrent(void)
         snprintf(buf, sizeof buf, "GNZDA,0000%02d,29,02,2024", i);
         assert(feed(&r, buf, edge + 100000));
         assert(feed(&r, buf, edge + 110000));
-        assert(r.nmea_map.samples == (unsigned)i && r.nmea_map.baseline_us == (i - 1) * SECOND);
-        assert(r.nmea_map.latency == 0 && r.nmea_map.source == FIX);
+        assert(r.serial[FIX - COARSE].map.samples == (unsigned)i && r.serial[FIX - COARSE].map.baseline_us == (i - 1) * SECOND);
+        assert(r.serial[FIX - COARSE].map.latency == 0 && r.serial[FIX - COARSE].map.source == FIX);
         if (i == 16)
-            assert(!fresh(r.pulse_map, edge) && fresh(r.nmea_map, edge + 100000));
+            assert(!fresh(r.pulse_map, edge) && fresh(r.serial[FIX - COARSE].map, edge + 100000));
     }
-    assert(r.pulse_map.revision == 2 && r.nmea_map.revision == 1);
-    assert(r.pulse_map.latency > 70000 && r.nmea_map.utc - r.pulse_map.utc < -70000);
+    assert(r.pulse_map.revision == 2 && r.serial[FIX - COARSE].map.revision == 1);
+    assert(r.pulse_map.latency > 70000 && r.serial[FIX - COARSE].map.utc - r.pulse_map.utc < -70000);
 }
 static void quality(void)
 {
@@ -115,18 +141,13 @@ static void quality(void)
             assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", edge + 85000));
         snprintf(buf, sizeof buf, "GNZDA,00000%d,29,02,2024", i);
         assert(feed(&r, buf, edge + 90000));
-        mapping_t m = r.pulse_map;
-        if (i == 3 || i == 7)
-            assert(m.pps_input_ns == 10000000 && m.uncertainty >= 30000);
-        if (i == 4 || i == 6)
-            assert(m.pps_input_ns == 1000000 && m.uncertainty >= 3000);
-        if (i == 5)
-            assert(m.pps_input_ns == 10 && m.uncertainty < 100 && m.calibrated);
-        if (i >= 8) {
-            assert(m.samples == 5 && !fresh(m, edge + 90000));
-            assert(!strcmp(ntp_reference(&m, edge + 90000), "LCL"));
-        }
+        assert(!r.pulse_map.samples); // only one isolated 3D observation
     }
+    assert(r.serial[COARSE-COARSE].map.samples == 1);
+    assert(r.serial[SIGNAL-COARSE].map.samples == 5);
+    assert(r.serial[FIX2-COARSE].map.samples == 2);
+    assert(r.serial[FIX-COARSE].map.samples == 1);
+    assert(!fresh(r.serial[FIX-COARSE].map, 10*SECOND));
     // A weak pulse has much less influence on phase than a strong one.
     receiver_t a = {.pps_input_ns = 10}, b;
     for (int i = 1; i <= 10; i++)
@@ -143,10 +164,10 @@ static void filter(void)
     for (int i = 1; i <= 1800; i++) {
         discipline(&r, (1700000000LL + i) * SECOND + i * 12, i * SECOND, SIGNAL);
         if (i == 1)
-            assert(r.nmea_map.uncertainty >= 45000);
+            assert(r.serial[SIGNAL - COARSE].map.uncertainty >= 45000);
     }
-    assert(abs(r.nmea_map.ppb - 12000) < 1000);
-    assert(r.nmea_map.uncertainty >= 45000 && r.nmea_map.uncertainty < 46000);
+    assert(abs(r.serial[SIGNAL - COARSE].map.ppb - 12000) < 1000);
+    assert(r.serial[SIGNAL - COARSE].map.uncertainty >= 45000 && r.serial[SIGNAL - COARSE].map.uncertainty < 46000);
     for (int i = 1; i <= 100; i++)
         calibrate(&r, 30000, i * SECOND);
     calibrate(&r, -50000, 101 * SECOND);
@@ -161,10 +182,10 @@ static void discontinuity(void)
     int64_t start = 1797766271LL * SECOND;
     discipline(&r, start - 938817, SECOND, SIGNAL);
     discipline(&r, start + SECOND, 2 * SECOND, SIGNAL);
-    assert(r.nmea_map.step == 938817 && r.nmea_map.revision == 2);
+    assert(r.serial[SIGNAL - COARSE].map.step == 938817 && r.serial[SIGNAL - COARSE].map.revision == 2);
     discipline(&r, start + 2 * SECOND, 3 * SECOND, SIGNAL);
-    assert(r.nmea_map.step_tick == 2 * SECOND && r.nmea_map.step == 938817);
-    assert(utc_at(r.nmea_map, 3 * SECOND) == start + 2 * SECOND);
+    assert(r.serial[SIGNAL - COARSE].map.step_tick == 2 * SECOND && r.serial[SIGNAL - COARSE].map.step == 938817);
+    assert(utc_at(r.serial[SIGNAL - COARSE].map, 3 * SECOND) == start + 2 * SECOND);
 }
 
 static void independent(void)
@@ -176,22 +197,22 @@ static void independent(void)
     for (int i = 0; i <= 2160; i++) {
         int64_t tick = (1 + 3600LL * i) * SECOND;
         int64_t serial = epoch + tick + 12LL * i * 3600 + ((i % 3) - 1) * 1200;
-        discipline(&r, serial - 30000, tick, i % 2 ? FIX : SIGNAL);
+        discipline(&r, serial - 30000, tick, SIGNAL);
         discipline(&reference, serial, tick, SIGNAL);
         if (i < 30)
             discipline(&r, epoch + tick + 5LL * i * 3600, tick, PPS);
-        assert(r.nmea_map.ppb == reference.nmea_map.ppb);
-        assert(r.nmea_map.utc == reference.nmea_map.utc - 30000);
+        assert(r.serial[SIGNAL - COARSE].map.ppb == reference.serial[SIGNAL - COARSE].map.ppb);
+        assert(r.serial[SIGNAL - COARSE].map.utc == reference.serial[SIGNAL - COARSE].map.utc - 30000);
     }
-    assert(r.nmea_map.samples == 2161 && r.nmea_map.baseline_us == 90LL * 86400 * SECOND);
-    assert(abs(r.nmea_map.ppb - 12000) <= 1 && r.nmea_map.rate_sigma_ppb <= 2);
-    assert(r.nmea_map.uncertainty >= 45000 && r.pulse_map.samples == 30);
+    assert(r.serial[SIGNAL - COARSE].map.samples == 2161 && r.serial[SIGNAL - COARSE].map.baseline_us == 90LL * 86400 * SECOND);
+    assert(abs(r.serial[SIGNAL - COARSE].map.ppb - 12000) <= 1 && r.serial[SIGNAL - COARSE].map.rate_sigma_ppb <= 2);
+    assert(r.serial[SIGNAL - COARSE].map.uncertainty >= 45000 && r.pulse_map.samples == 30);
     assert(r.pulse_map.pps_tick == (1 + 3600LL * 29) * SECOND);
-    mapping_t last = r.nmea_map;
+    mapping_t last = r.serial[SIGNAL - COARSE].map;
     discipline(&r, epoch + last.tick + SECOND, last.tick + SECOND, PPS);
-    assert(!memcmp(&last, &r.nmea_map, sizeof last));
+    assert(!memcmp(&last, &r.serial[SIGNAL - COARSE].map, sizeof last));
     discipline(&r, last.utc + 2 * SECOND, last.tick + SECOND, SIGNAL);
-    assert(r.nmea_map.samples == 1 && r.nmea_map.baseline_us == 0);
+    assert(r.serial[SIGNAL - COARSE].map.samples == 1 && r.serial[SIGNAL - COARSE].map.baseline_us == 0);
 }
 static receiver_t training(bool variable)
 {
@@ -223,8 +244,8 @@ static void adaptive(void)
         discipline(&variable, utc + (i % 3 - 1) * 5000, i * SECOND, SIGNAL);
     }
     assert(calm.pulse_map.samples == 900 && calm.pulse_map.tick == anchor.tick);
-    assert(calm.nmea_map.nmea_sigma < variable.nmea_map.nmea_sigma);
-    assert(llabs(calm.nmea_map.utc - utc_at(anchor, 2700 * SECOND)) < 10);
+    assert(calm.serial[SIGNAL - COARSE].map.nmea_sigma < variable.serial[SIGNAL - COARSE].map.nmea_sigma);
+    assert(llabs(calm.serial[SIGNAL - COARSE].map.utc - utc_at(anchor, 2700 * SECOND)) < 10);
 }
 
 static void edge_timing(void)
@@ -316,6 +337,7 @@ int main(void)
         assert(capture_us(321, 80, count, t + 321 + 12345) == t + 321);
     }
     acquisition();
+    serial_classes();
     configured_uart();
     lock();
     quality();

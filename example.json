@@ -18,6 +18,8 @@
     "calibration_us": 0
   },
   "lora": {
+    "rx": 1,
+    "tx": 0,
     "channel": 18,
     "ntp_broadcast": 0,
     "ntp_listen": 0,

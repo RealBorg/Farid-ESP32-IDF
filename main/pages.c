@@ -3,6 +3,7 @@
 #include "screen.h"
 #include "farid.h"
 #include "pages.h"
+#include "block.h"
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -198,7 +199,6 @@ cJSON *page_data(int page, daily_t cache[2])
 }
 
 _Static_assert(sizeof paths / sizeof paths[0] == GNSS + 1, "route count");
-#ifdef CONFIG_FARID_LORA_TX
 static char token[33];
 static esp_err_t send_message(httpd_req_t *req)
 {
@@ -226,7 +226,6 @@ static esp_err_t send_message(httpd_req_t *req)
         httpd_resp_set_status(req, "409 Conflict");
     return httpd_resp_sendstr(req, ok ? "Queued" : "Unavailable, busy or invalid message");
 }
-#endif
 // Text responses are inserted with textContent, including untrusted radio messages.
 // The clock sends the same seven SSD1306 pixel rows used by the physical screen.
 static esp_err_t face(httpd_req_t *req, int page, daily_t cache[2])
@@ -295,7 +294,7 @@ static esp_err_t get(httpd_req_t *req)
     if (!json && !form && !strcmp(req->uri + 1 + len, "?screen"))
         return face(req, page, cache);
     if (json) {
-        cJSON *obj = page_data(page, cache);
+        cJSON *obj = page == NAV ? nav_response() : page_data(page, cache);
         char *data = obj ? cJSON_PrintUnformatted(obj) : NULL;
         cJSON_Delete(obj);
         if (!data)
@@ -343,12 +342,11 @@ static esp_err_t get(httpd_req_t *req)
             "id=f>",
             850 + settings.lora_channel);
         CHUNK(line);
-#ifndef CONFIG_FARID_LORA_TX
-        CHUNK("<p>Transmission disabled. Enable LoRa sends under FARID in menuconfig.</p><fieldset "
-              "disabled>");
-#else
-        CHUNK("<fieldset>");
-#endif
+        if (settings.lora_tx)
+            CHUNK("<fieldset>");
+        else
+            CHUNK("<p>Transmission disabled. Set lora.tx to 1 in config.json and reboot.</p>"
+                  "<fieldset disabled>");
         snprintf(line, sizeof line,
                  "<label>Address<input type=number min=0 max=65535 value=%d id=a "
                  "required></label><label>Net "
@@ -359,15 +357,15 @@ static esp_err_t get(httpd_req_t *req)
                  "-~]+'><button>Send</button></fieldset></form><output id=result></output>",
                  settings.lora_addr, settings.lora_netid, MAX_TX_DBM, settings.lora_pwr);
         CHUNK(line);
-#ifdef CONFIG_FARID_LORA_TX
-        CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "
-              "nominal';p.oninput();f.onsubmit=async "
-              "e=>{e.preventDefault();result.textContent=await(await "
-              "fetch('/lora_send',{method:'POST',headers:{'X-Farid-Token':'");
-        CHUNK(token);
-        CHUNK("','X-Address':a.value,'X-Network':n.value,'X-Power':p.value},body:m.value})).text()}"
-              "</script>");
-#endif
+        if (settings.lora_tx) {
+            CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "
+                  "nominal';p.oninput();f.onsubmit=async "
+                  "e=>{e.preventDefault();result.textContent=await(await "
+                  "fetch('/lora_send',{method:'POST',headers:{'X-Farid-Token':'");
+            CHUNK(token);
+            CHUNK("','X-Address':a.value,'X-Network':n.value,'X-Power':p.value},body:m.value})).text()}"
+                  "</script>");
+        }
     } else {
         snprintf(line, sizeof line,
                  "<main><header>%s<span id=badge></span></header>"
@@ -406,12 +404,12 @@ static esp_err_t get(httpd_req_t *req)
 }
 void pages_register(httpd_handle_t http)
 {
-#ifdef CONFIG_FARID_LORA_TX
-    for (int i = 0; i < 4; i++)
-        snprintf(token + 8 * i, 9, "%08x", (unsigned)esp_random());
-    httpd_uri_t post = {.uri = "/lora_send", .method = HTTP_POST, .handler = send_message};
-    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &post));
-#endif
+    if (settings.lora_tx) {
+        for (int i = 0; i < 4; i++)
+            snprintf(token + 8 * i, 9, "%08x", (unsigned)esp_random());
+        httpd_uri_t post = {.uri = "/lora_send", .method = HTTP_POST, .handler = send_message};
+        ESP_ERROR_CHECK(httpd_register_uri_handler(http, &post));
+    }
     httpd_uri_t clear = {.uri = "/nav_track.csv", .method = HTTP_DELETE, .handler = track_delete};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &clear));
     httpd_uri_t all = {.uri = "/*", .method = HTTP_GET, .handler = get};

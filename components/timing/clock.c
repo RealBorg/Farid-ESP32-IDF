@@ -25,7 +25,7 @@ const char *clock_source(mapping_t m, int64_t now)
 {
     if (m.source == RADIO_TIME || m.source == IP_TIME)
         return !fresh(m, now) ? "HOLDOVER" : m.source == RADIO_TIME ? "LoRa" : "NTP";
-    static const char *names[] = {"WAIT", "NMEA", "NMEA SAT", "GNSS FIX", "PPS"};
+    static const char *names[] = {"WAIT", "NMEA_RTC", "NMEA_SAT", "NMEA_2D", "NMEA_3D", "NMEA_PPS"};
     if (m.pps_invalid || (m.source && now - m.tick > 2 * SECOND) ||
         (m.source >= SIGNAL && m.source < PPS && !m.satellite))
         return "HOLDOVER";
@@ -295,56 +295,58 @@ static void lock_pps(receiver_t *r, int64_t tick, int64_t raw, bool reset)
 // Serial delay contributes phase bias, but a constant delay cancels in
 // frequency. Use a constant-rate Kalman fit over the whole observation
 // span. Keep only the last nine observations for the current phase.
-static void serial_sample(receiver_t *r, int64_t tick, int64_t raw, bool reset)
+static void serial_sample(receiver_t *r, serial_clock_t *s, int64_t tick, int64_t raw, bool reset)
 {
-    mapping_t *m = &r->nmea_map;
+    mapping_t *m = &s->map;
     int64_t prior = m->source ? utc_ns_at(m, tick) : 0;
     if (reset) {
         record_step(m, tick, raw + tick - utc_at(*m, tick));
-        r->serial = (clock_fit_t){0};
-        r->serial_start = tick;
+        s->fit = (clock_fit_t){0};
+        s->start = tick;
         m->samples = 0;
     }
     if (reset || tick - m->tick > 2500000) {
-        r->offsets = r->ticks = r->jitter = (series_t){0};
-        r->prev_offset = raw;
+        s->offsets = s->ticks = s->jitter = (series_t){0};
+        s->prev_offset = raw;
     }
     // A second difference cancels constant phase and rate. Its variance
     // is six times the independent timestamp variance at equal spacing.
-    int64_t delta = raw - r->prev_offset;
-    if (r->offsets.count >= 2)
-        push(&r->jitter, llabs(delta - r->prev_delta));
-    r->prev_delta = delta;
-    r->prev_offset = raw;
-    push(&r->offsets, raw);
-    push(&r->ticks, tick);
+    int64_t delta = raw - s->prev_offset;
+    if (s->offsets.count >= 2)
+        push(&s->jitter, llabs(delta - s->prev_delta));
+    s->prev_delta = delta;
+    s->prev_offset = raw;
+    push(&s->offsets, raw);
+    push(&s->ticks, tick);
     double bias = square(r->bias / 3.);
-    double noise = r->jitter.count ? square(MAD_TO_SIGMA * median(&r->jitter)) / 6 : bias;
+    double noise = s->jitter.count ? square(MAD_TO_SIGMA * median(&s->jitter)) / 6 : bias;
     noise = fmax(TICK_VAR, noise);
     m->nmea_sigma = bound(sqrt(noise));
     // Limit the leverage of unusually quiet windows on the long-term slope.
-    observe(&r->serial, tick, raw, fmax(noise, 1e6), 0, 0, square(RATE_LIMIT / 3));
-    clock_fit_t current = r->serial;
+    observe(&s->fit, tick, raw, fmax(noise, 1e6), 0, 0, square(RATE_LIMIT / 3));
+    clock_fit_t current = s->fit;
     series_t projected = {0};
-    for (unsigned i = 0; i < r->offsets.count; i++)
+    for (unsigned i = 0; i < s->offsets.count; i++)
         push(&projected,
-             r->offsets.samples[i] + llround((tick - r->ticks.samples[i]) * current.rate / 1e6));
+             s->offsets.samples[i] + llround((tick - s->ticks.samples[i]) * current.rate / 1e6));
     current.origin = median(&projected);
     current.phase = 0;
     double span =
-        (tick - r->ticks.samples[r->ticks.count < SERIAL_SAMPLES ? 0 : r->ticks.next]) / 1e6;
+        (tick - s->ticks.samples[s->ticks.count < SERIAL_SAMPLES ? 0 : s->ticks.next]) / 1e6;
     current.xx =
         bias + MEDIAN_VARIANCE_FACTOR * noise / projected.count + square(span) * current.yy;
     current.xy = 0;
     clock_publish(m, &current, prior, m->ppb);
-    m->baseline_us = tick - r->serial_start;
+    m->baseline_us = tick - s->start;
     m->nmea_error = bound(3 * sqrt(bias + noise + square(span) * current.yy));
     m->latency = r->serial_delay;
 }
 
 void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
 {
-    mapping_t *m = src == PPS ? &r->pulse_map : &r->nmea_map;
+    if (src < COARSE || src > PPS)
+        return;
+    mapping_t *m = src == PPS ? &r->pulse_map : &r->serial[src - COARSE].map;
     if (m->source && tick <= m->tick)
         return;
     int64_t raw = utc - tick;
@@ -354,7 +356,7 @@ void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)
         if (m->tick != tick)
             return;
     } else {
-        serial_sample(r, tick, raw, step || m->source == COARSE);
+        serial_sample(r, &r->serial[src - COARSE], tick, raw, step);
         m->satellite = src != COARSE;
     }
     m->source = src;

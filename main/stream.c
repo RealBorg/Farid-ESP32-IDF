@@ -17,6 +17,7 @@ typedef struct {
     char line[251];
 } record_t;
 static block_t latest;
+static nav_state_t public_nav;
 static position_t last_fix;
 static SemaphoreHandle_t lock;
 static QueueHandle_t queue;
@@ -45,11 +46,22 @@ void publish_block(const block_t *b, int64_t epoch)
     position_t nav = b->nav;
     xSemaphoreTake(lock, portMAX_DELAY);
     latest = *b;
+    nav_update(&public_nav, b, epoch);
     if (nav.quality)
         last_fix = nav;
     xSemaphoreGive(lock);
     if (nav.quality && epoch)
         track_record(nav, epoch);
+}
+
+cJSON *nav_response(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    nav_state_t state = public_nav;
+    xSemaphoreGive(lock);
+    mapping_t m = snapshot();
+    int64_t now = esp_timer_get_time();
+    return nav_json(&state, now, m.source ? utc_at(m, now) / SECOND : 0);
 }
 
 static void disconnect_peer(int *fd)

@@ -143,11 +143,17 @@ void block_add(block_t *b, const char *line, size_t length, int64_t tick, unsign
         a->sats = atoi(f[7]);
         a->hdop = value(f[8]);
         if (strlen(f[6]) == 1 && *f[6] >= '1' && *f[6] <= '5' &&
-            isfinite(a->lat) && isfinite(a->lon) && isfinite(a->alt))
-            a->quality = *f[6] - '0';
+            isfinite(a->lat) && isfinite(a->lon)) {
+            b->position_valid = true;
+            if (isfinite(a->alt))
+                a->quality = *f[6] - '0';
+        }
     } else if (!strcmp(type, "RMC") && n >= 9 && !strcmp(f[2], "A")) {
-        a->speed = atof(f[7]) * 1.852;
-        a->course = atof(f[8]);
+        double speed = value(f[7]), course = value(f[8]);
+        b->speed_valid = isfinite(speed) && speed >= 0;
+        b->course_valid = isfinite(course) && course >= 0 && course <= 360;
+        a->speed = b->speed_valid ? speed * 1.852 : 0;
+        a->course = b->course_valid ? course : 0;
     }
 }
 
@@ -241,4 +247,55 @@ void block_json(const block_t *b, cJSON *root)
         }
 #undef F
     }
+}
+
+void nav_update(nav_state_t *s, const block_t *b, int64_t epoch)
+{
+    s->tick = b->nav.tick;
+    s->visible = b->count;
+    s->received = 0;
+    for (unsigned i = 0; i < b->count; i++)
+        s->received += b->GNGSV[i].snr > 0;
+    s->fix = b->position_valid ? b->GNGSA.fix : 0;
+    if (s->fix < 2)
+        return;
+    s->position = b->nav;
+    if (!b->speed_valid)
+        s->position.speed = NAN;
+    if (!b->course_valid)
+        s->position.course = NAN;
+    s->epoch = epoch;
+    s->used = b->nav.sats > 0 ? b->nav.sats : 0;
+    s->hdop = b->GNGSA.hdop > 0 ? b->GNGSA.hdop : b->nav.hdop;
+    s->pdop = b->GNGSA.pdop;
+    s->vdop = b->GNGSA.vdop;
+}
+
+cJSON *nav_json(const nav_state_t *s, int64_t now, int64_t utc)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (!o)
+        return NULL;
+    const position_t *p = &s->position;
+    bool recent = s->tick && now >= s->tick && now - s->tick <= 3 * SECOND;
+    int fix = recent ? s->fix : 0;
+    cJSON_AddStringToObject(o, "source", "NMEA");
+    number(o, "latitude", p->tick ? p->lat : NAN);
+    number(o, "longitude", p->tick ? p->lon : NAN);
+    number(o, "altitude", p->tick ? p->alt : NAN);
+    number(o, "velocity", p->tick ? p->speed / 3.6 : NAN);
+    number(o, "course", p->tick ? p->course : NAN);
+    number(o, "time", utc ? (double)utc : NAN);
+    cJSON_AddStringToObject(o, "fix", fix == 3 ? "3D" : fix == 2 ? "2D" : "NONE");
+    number(o, "fix_time", s->epoch ? (double)s->epoch : NAN);
+    number(o, "satellites", recent ? s->visible : 0);
+    number(o, "satellites_received", recent ? s->received : 0);
+    number(o, "satellites_used", fix >= 2 ? s->used : 0);
+    number(o, "hdop", fix >= 2 && s->hdop > 0 ? s->hdop : NAN);
+    number(o, "pdop", fix >= 2 && s->pdop > 0 ? s->pdop : NAN);
+    number(o, "vdop", fix >= 2 && s->vdop > 0 ? s->vdop : NAN);
+    if (cJSON_GetArraySize(o) == 15)
+        return o;
+    cJSON_Delete(o);
+    return NULL;
 }

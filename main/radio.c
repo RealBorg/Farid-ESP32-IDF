@@ -94,7 +94,7 @@ static bool scheduled(packet_t *p)
         }
     }
     unsigned seconds = settings.ntp_broadcast;
-    if (!seconds)
+    if (!settings.lora_tx || !seconds)
         return false;
     int64_t now = esp_timer_get_time();
     if (previous_edge) {
@@ -186,7 +186,8 @@ static bool receive(void)
     CMD(0x8c, 0, 8, 0, 255, 1, 0);
     CMD(2, 255, 255);
     discard_radio_edges();
-    CMD(0x82, 255, 255, 255);
+    if (settings.lora_rx)
+        CMD(0x82, 255, 255, 255);
     return true;
 }
 static bool init(void)
@@ -276,7 +277,7 @@ static bool poll_radio(bool *busy)
         errors++;
         return true;
     }
-    if (!(irq[1] & 2))
+    if (!settings.lora_rx || !(irq[1] & 2))
         return true;
     if (!transfer((uint8_t[]){0x13, 0}, 2, info, 2) ||
         !transfer((uint8_t[]){0x1e, info[1], 0}, 3, data, info[0]) ||
@@ -311,7 +312,7 @@ static void task(void *arg)
     bool busy = false;
     int64_t deadline = 0;
     if (online)
-        note("SX1262 RX %d MHz", 850 + settings.lora_channel);
+        note("SX1262 %d MHz", 850 + settings.lora_channel);
     while (online) {
         if (gpio_get_level(14) || (busy && esp_timer_get_time() > deadline)) {
             if (!poll_radio(&busy))
@@ -361,6 +362,11 @@ void radio_start(void)
         .pin_bit_mask = (BOARD_FEM ? (1ULL << 2) | (1ULL << 5) | (1ULL << 7) : 0) | (1ULL << 12),
         .mode = GPIO_MODE_OUTPUT};
     gpio_config(&outputs);
+    if (!settings.lora_rx && !settings.lora_tx) {
+        gpio_set_level(12, 0);
+        fem(7, 0);
+        return;
+    }
     fem(7, 1);
     gpio_set_direction(13, GPIO_MODE_INPUT);
     // GPIO14 is already configured by the MCPWM capture driver.
@@ -382,11 +388,6 @@ void radio_start(void)
         note("SPI unavailable");
     }
 }
-#ifdef CONFIG_FARID_LORA_TX
-#define TX_ENABLED true
-#else
-#define TX_ENABLED false
-#endif
 void radio_pause(bool pause)
 {
     paused = pause;
@@ -397,7 +398,7 @@ void radio_pause(bool pause)
 static bool enqueue(const char *text, unsigned addr, unsigned net, int dbm)
 {
     size_t n = strlen(text);
-    if (paused || !online || radio_drive(dbm) < -9 || !n || n > 249)
+    if (!settings.lora_tx || paused || !online || radio_drive(dbm) < -9 || !n || n > 249)
         return false;
 
     packet_t p = {.dbm = dbm, .size = n + 6, .bytes = {addr >> 8, addr, net, 0x11}};
@@ -407,7 +408,7 @@ static bool enqueue(const char *text, unsigned addr, unsigned net, int dbm)
 }
 bool radio_send(const char *text, unsigned addr, unsigned net, int dbm)
 {
-    if (!TX_ENABLED)
+    if (!settings.lora_tx)
         return false;
     for (const char *p = text; *p; p++)
         if (*p < 32 || *p > 126)
@@ -424,7 +425,7 @@ bool send_beacon(void)
 {
     position_t p;
     char text[80];
-    if (transmitting || !current_position(&p))
+    if (!settings.lora_tx || transmitting || !current_position(&p))
         return false;
     mapping_t m = snapshot();
     int64_t now = esp_timer_get_time();
@@ -455,11 +456,12 @@ void radio_data(cJSON *o, bool stats)
     int64_t edge = last_edge, utc = last_utc;
     portEXIT_CRITICAL(&guard);
     cJSON_AddBoolToObject(o, "online", online);
-    cJSON_AddBoolToObject(o, "tx_enabled", online);
-    cJSON_AddBoolToObject(o, "http_tx_enabled", TX_ENABLED);
+    cJSON_AddBoolToObject(o, "rx_enabled", settings.lora_rx);
+    cJSON_AddBoolToObject(o, "tx_enabled", settings.lora_tx);
+    cJSON_AddBoolToObject(o, "http_tx_enabled", settings.lora_tx);
     bool ready = online, busy = transmitting;
-    cJSON_AddStringToObject(o, "rx_state", !ready ? "Off" : busy ? "Busy" : "Ready");
-    cJSON_AddStringToObject(o, "tx_state", !ready ? "Off" : busy ? "Busy" : "Ready");
+    cJSON_AddStringToObject(o, "rx_state", !settings.lora_rx || !ready ? "Off" : busy ? "Busy" : "Ready");
+    cJSON_AddStringToObject(o, "tx_state", !settings.lora_tx || !ready ? "Off" : busy ? "Busy" : "Ready");
     int power = power_dbm;
     cJSON_AddNumberToObject(o, "tx_dbm", power);
     cJSON_AddNumberToObject(o, "tx_mw", pow(10, power / 10.));

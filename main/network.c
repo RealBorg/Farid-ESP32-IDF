@@ -64,7 +64,7 @@ static esp_err_t status(httpd_req_t *req)
     mapping_t m = clock_snapshot(&report, NULL);
     int64_t now = report.now;
     char body[1536], epoch[32] = "null", dispersion[32] = "null";
-    const mapping_t *pps = &report.clocks[PPS_SLOT], *serial = &report.clocks[NMEA_SLOT];
+    const mapping_t *pps = &report.clocks[PPS_SLOT], *serial = &report.clocks[serial_slot(&report)];
     snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
     if (m.source)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
@@ -74,7 +74,7 @@ static esp_err_t status(httpd_req_t *req)
         snprintf(peer, sizeof peer, IPSTR, IP2STR(&ref));
     int n = snprintf(
         body, sizeof body,
-        "{\"source\":\"%s\",\"reference_id\":\"%s\",\"ntp_available\":true,\"synchronized\":%s,"
+        "{\"ntp_client_status\":\"%s\",\"source\":\"%s\",\"reference_id\":\"%s\",\"ntp_available\":true,\"synchronized\":%s,"
         "\"upstream\":\"%s\",\"stratum\":%u,\"utc_us\":%s,\"age_us\":%" PRId64 ","
         "\"frequency_ppb\":%" PRId32 ",\"uncertainty_us\":%" PRId32 ",\"pps_pairs\":%" PRIu32 ","
         "\"gps_baud\":%" PRIu32 ",\"wire_delay_us\":%" PRId32 ",\"latency_calibrated\":%s,"
@@ -85,7 +85,7 @@ static esp_err_t status(httpd_req_t *req)
         "\"precision\":%d,\"dispersion_us\":%s,\"phase_sigma_us\":%" PRIu32
         ",\"frequency_sigma_ppb\":%" PRIu32 ",\"pps_age_us\":%" PRId64
         ",\"nmea_baseline_us\":%" PRId64 ",\"rate_walk_ppm2_s\":%.6g",
-        clock_source(m, now), ntp_reference(&m, now),
+        ip_client_status(), clock_source(m, now), ntp_reference(&m, now),
         !strcmp(ntp_reference(&m, now), "LCL") ? "false" : "true", peer,
         (unsigned)(!strcmp(ntp_reference(&m, now), "LCL") ? 16
                    : m.stratum                            ? m.stratum
@@ -226,6 +226,8 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_CONNECTED) {
             connected = true;
+            if (settings.address.ip.addr)
+                station_ip(settings.address.ip.addr);
             connecting = false;
             return;
         }

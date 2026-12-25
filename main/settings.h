@@ -6,7 +6,7 @@ typedef struct {
     char ssid[33], password[65];
     char ntp_server[128];
     uint32_t ntp_broadcast;
-    uint8_t ntp_listen;
+    uint8_t ntp_listen, lora_rx, lora_tx;
     esp_netif_ip_info_t address;
     esp_netif_dns_info_t dns;
     bool home_set;

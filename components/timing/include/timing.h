@@ -4,7 +4,7 @@
 #include <stdint.h>
 #define SECOND 1000000LL
 #define SERIAL_SAMPLES 9
-typedef enum { WAITING, COARSE, SIGNAL, FIX, PPS, RADIO_TIME, IP_TIME } source_t;
+typedef enum { WAITING, COARSE, SIGNAL, FIX2, FIX, PPS, RADIO_TIME, IP_TIME } source_t;
 
 // Value copy for readers. UTC is Unix time, monotonic ticks are microseconds.
 typedef struct {
@@ -49,17 +49,23 @@ typedef struct {
     unsigned count;
 } stability_t;
 typedef struct {
-    mapping_t nmea_map, pulse_map;
-    clock_fit_t pps, serial;
+    mapping_t map;
+    clock_fit_t fit;
+    series_t jitter, offsets, ticks;
+    int64_t start, prev_offset, prev_delta;
+} serial_clock_t;
+typedef struct {
+    serial_clock_t serial[PPS - COARSE]; // indexed by source - COARSE
+    mapping_t pulse_map;
+    clock_fit_t pps;
     stability_t scales[16];
     unsigned consecutive;
     double initial_ppm, walk, alignment_variance;
-    series_t latency, jitter, offsets, ticks;
-    int64_t serial_start, prev_offset, prev_delta;
+    series_t latency;
     int serial_delay;
     double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
-    int64_t date, date_tick, gga_tick, gga_edge, processed_tick;
+    int64_t date, date_tick, gga_tick, gga_edge, processed_tick, processed_epoch;
     int tod, frac, wire, bias, baud, calibration;
     bool fixed;
     unsigned dimension;

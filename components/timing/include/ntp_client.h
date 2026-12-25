@@ -26,7 +26,7 @@ int64_t interpolate_ns(int64_t a, int64_t b, int64_t epoch, int64_t event);
 
 enum {
     PPS_SLOT,
-    NMEA_SLOT,
+    RTC_SLOT, SAT_SLOT, FIX2_SLOT, FIX3_SLOT,
     IP_SLOT,
     RADIO_SLOT,
     RADIO_PEERS = 8,
@@ -37,10 +37,12 @@ typedef struct {
     unsigned selected, radio, live_mask;
     int64_t now, ranked_at;
     int32_t nmea_correction_us;
+    unsigned correction_slot;
     uint32_t serial_revision, pulse_sigma_ns;
 } clock_bank_t;
 uint64_t root_distance_us(const mapping_t *m, int64_t tick);
 mapping_t serving_clock(const clock_bank_t *bank, unsigned slot);
+unsigned serial_slot(const clock_bank_t *bank);
 unsigned local_slot(const clock_bank_t *bank, int64_t now);
 void maintain_clocks(clock_bank_t *bank, int64_t now);
 void select_clocks(clock_bank_t *bank, int64_t now);

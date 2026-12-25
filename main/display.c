@@ -145,7 +145,7 @@ static void press(bool hold)
     menu = -1;
     switch (selected) {
     case BEACON:
-        feedback(send_beacon() ? "BEACON QUEUED" : "NO FIX OR RADIO BUSY");
+        feedback(!settings.lora_tx ? "TX DISABLED" : send_beacon() ? "BEACON QUEUED" : "NO FIX OR RADIO BUSY");
         break;
     case AP_ON:
     case STA_ON:

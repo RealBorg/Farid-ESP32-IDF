@@ -164,7 +164,7 @@ void app_main(void)
         if (network)
             network_poll();
         int64_t now = esp_timer_get_time();
-        if (settings.beacon_interval && now >= beacon) {
+        if (settings.lora_tx && settings.beacon_interval && now >= beacon) {
             send_beacon();
             beacon = now + settings.beacon_interval * SECOND;
         }

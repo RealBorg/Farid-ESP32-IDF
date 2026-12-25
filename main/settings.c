@@ -25,6 +25,7 @@
 #endif
 static const settings_t defaults = {.baud = 115200,
                                     .pps = DEFAULT_PPS,
+                                    .lora_rx = 1,
                                     .lora_channel = 18,
                                     .lora_sf = 7,
                                     .lora_cr = 1,
@@ -131,7 +132,7 @@ static bool decode(cJSON *root, settings_t *s)
           *track = KEY(root, "tracking");
     if (!network(net, s) || !read_home(KEY(root, "home"), s) ||
         !fields(gnss, "baud pps calibration_us") ||
-        !fields(lora, "channel bw sf cr pwr netid addr beacon ntp_broadcast ntp_listen") ||
+        !fields(lora, "rx tx channel bw sf cr pwr netid addr beacon ntp_broadcast ntp_listen") ||
         !fields(track, "autosave"))
         return false;
 #define NUM(obj, key, dst, lo, hi)                                                                 \
@@ -146,6 +147,8 @@ static bool decode(cJSON *root, settings_t *s)
     NUM(gnss, "baud", s->baud, 4800, 115200);
     NUM(gnss, "pps", s->pps, 0, 1);
     NUM(gnss, "calibration_us", s->calibration, -250000, 250000);
+    NUM(lora, "rx", s->lora_rx, 0, 1);
+    NUM(lora, "tx", s->lora_tx, 0, 1);
     NUM(lora, "channel", s->lora_channel, 0, 80);
     NUM(lora, "bw", s->lora_bw, 0, 2);
     NUM(lora, "sf", s->lora_sf, 7, 12);

@@ -14,8 +14,8 @@ int main(void)
                       (int)(seed % 6001) - 3000;
         discipline(&r, utc, tick, SIGNAL);
         if (i == 3600 || i % 2592000 == 0)
-            printf("%d s, %.9f ppb, %.9g ppb sigma, %d us uncertainty\n", i, r.nmea_map.fit_ppb,
-                   1000 * sqrt(r.nmea_map.rate_var), r.nmea_map.uncertainty);
+            printf("%d s, %.9f ppb, %.9g ppb sigma, %d us uncertainty\n", i, r.serial[SIGNAL - COARSE].map.fit_ppb,
+                   1000 * sqrt(r.serial[SIGNAL - COARSE].map.rate_var), r.serial[SIGNAL - COARSE].map.uncertainty);
     }
-    assert(r.nmea_map.samples == 90 * 86400 && fabs(r.nmea_map.fit_ppb - 12000.375) < 0.01);
+    assert(r.serial[SIGNAL - COARSE].map.samples == 90 * 86400 && fabs(r.serial[SIGNAL - COARSE].map.fit_ppb - 12000.375) < 0.01);
 }

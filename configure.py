@@ -97,7 +97,7 @@ def convert(path):
         "gnss": dict(baud=int(v["gps_baud"]), pps=int(v["pps"]),
                      calibration_us=int(v["calibration_us"])),
         "lora": {**{k[5:]: int(v[k]) for k in OPTIONS if k.startswith("lora_")},
-                 "ntp_broadcast": 0, "ntp_listen": 0, "beacon": int(v["beacon_interval"])},
+                 "rx": 1, "tx": 0, "ntp_broadcast": 0, "ntp_listen": 0, "beacon": int(v["beacon_interval"])},
         "tracking": {"autosave": int(v["tracking_autosave"])},
     }
 

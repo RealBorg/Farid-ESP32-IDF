@@ -87,7 +87,7 @@ static void handoff(void)
     for (int i = -1; i <= 1; i++) {
         int64_t bias = i ? i * 30000 : SECOND;
         clock_bank_t b = {0};
-        mapping_t *p = b.clocks + PPS_SLOT, *s = b.clocks + NMEA_SLOT;
+        mapping_t *p = b.clocks + PPS_SLOT, *s = b.clocks + SAT_SLOT;
         *p = (mapping_t){
             .source = PPS, .tick = SECOND, .utc = 1700000000LL * SECOND, .uncertainty = 2};
         *s = (mapping_t){.source = SIGNAL,
@@ -103,7 +103,7 @@ static void handoff(void)
         s->tick += 3 * SECOND;
         s->reference_utc = s->utc;
         maintain_clocks(&b, 4 * SECOND);
-        assert(b.selected == NMEA_SLOT);
+        assert(b.selected == SAT_SLOT);
         mapping_t served = serving_clock(&b, b.selected);
         assert(served.utc == served.reference_utc && s->utc == p->utc + 3 * SECOND + bias);
         if (!i) {
@@ -114,10 +114,10 @@ static void handoff(void)
         s->utc += SECOND + 7;
         s->tick += SECOND;
         maintain_clocks(&b, 5 * SECOND);
-        assert(serving_clock(&b, NMEA_SLOT).utc == served.utc + SECOND + 7);
+        assert(serving_clock(&b, SAT_SLOT).utc == served.utc + SECOND + 7);
         s->satellite = false;
         maintain_clocks(&b, 5 * SECOND);
-        assert(b.selected == NMEA_SLOT && b.nmea_correction_us == -bias);
+        assert(b.selected == SAT_SLOT && b.nmea_correction_us == -bias);
         assert(!strcmp(ntp_reference(s, 5 * SECOND), "LCL"));
         s->satellite = true;
         s->revision++;
@@ -127,6 +127,13 @@ static void handoff(void)
 }
 int main(void)
 {
+    clock_bank_t local = {0};
+    local.clocks[RTC_SLOT] = (mapping_t){.tick = SECOND, .source = COARSE};
+    maintain_clocks(&local, SECOND);
+    assert(local.selected == RTC_SLOT && !local.live_mask);
+    local.clocks[FIX2_SLOT] = (mapping_t){.tick = 2*SECOND, .source = FIX2, .satellite = true};
+    maintain_clocks(&local, 2*SECOND);
+    assert(local.selected == FIX2_SLOT && local_slot(&local, 2*SECOND) == FIX2_SLOT);
     uint8_t p[8];
     int64_t epoch = 2200000000LL * NTP_NS + 123456789;
     ntp_stamp_ns(p, epoch);
@@ -179,17 +186,17 @@ int main(void)
     assert(bank.selected == IP_SLOT && bank.ranked_at == SECOND);
     maintain_clocks(&bank, 61 * SECOND);
     assert(bank.selected == RADIO_SLOT);
-    bank.clocks[NMEA_SLOT] =
+    bank.clocks[SAT_SLOT] =
         (mapping_t){.tick = 62 * SECOND, .source = SIGNAL, .satellite = true, .uncertainty = 45000};
     bank.clocks[PPS_SLOT] = (mapping_t){.tick = 62 * SECOND, .source = PPS, .uncertainty = 0};
     maintain_clocks(&bank, 62 * SECOND);
     assert(bank.selected == PPS_SLOT);
-    bank.clocks[NMEA_SLOT].tick = 65 * SECOND;
+    bank.clocks[SAT_SLOT].tick = 65 * SECOND;
     maintain_clocks(&bank, 65 * SECOND);
-    assert(bank.selected == RADIO_SLOT && local_slot(&bank, 65 * SECOND) == NMEA_SLOT);
+    assert(bank.selected == RADIO_SLOT && local_slot(&bank, 65 * SECOND) == SAT_SLOT);
     bank.clocks[RADIO_SLOT].valid_until = bank.clocks[IP_SLOT].valid_until = 65 * SECOND;
     maintain_clocks(&bank, 66 * SECOND);
-    assert(bank.selected == NMEA_SLOT);
+    assert(bank.selected == SAT_SLOT);
     handoff();
     test_udp();
     test_radio();

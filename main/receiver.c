@@ -62,11 +62,16 @@ void clock_housekeeping(void)
 static void publish_local(void)
 {
     xSemaphoreTake(bank_lock, portMAX_DELAY);
-    if (bank.clocks[PPS_SLOT].revision != receiver.pulse_map.revision ||
-        bank.clocks[NMEA_SLOT].revision != receiver.nmea_map.revision)
+    if (bank.clocks[PPS_SLOT].revision != receiver.pulse_map.revision)
         bank.ranked_at = 0;
     bank.clocks[PPS_SLOT] = receiver.pulse_map;
-    bank.clocks[NMEA_SLOT] = receiver.nmea_map;
+    for (unsigned i = RTC_SLOT; i < IP_SLOT; i++) {
+        const mapping_t *m = &receiver.serial[i - RTC_SLOT].map;
+        if (bank.clocks[i].revision != m->revision)
+            bank.ranked_at = 0;
+        bank.clocks[i] = *m;
+        bank.clocks[i].baud = receiver.baud;
+    }
     publish_selection();
     xSemaphoreGive(bank_lock);
 }
@@ -86,7 +91,7 @@ void remote_time(unsigned slot, mapping_t m)
 mapping_t nmea_snapshot(void)
 {
     xSemaphoreTake(bank_lock, portMAX_DELAY);
-    mapping_t m = bank.clocks[NMEA_SLOT];
+    mapping_t m = bank.clocks[serial_slot(&bank)];
     xSemaphoreGive(bank_lock);
     return m;
 }
@@ -318,7 +323,6 @@ static void tune(unsigned baud)
     ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, baud));
     uart_flush_input(UART_NUM_1);
     receiver.baud = baud;
-    receiver.nmea_map.baud = baud;
     publish_local();
     note("Listening at %u", baud);
 }
@@ -352,7 +356,7 @@ static void finish_block(void)
     block_finish(&pending);
     // Use the block's own validated calendar label. A still-fresh PPS
     // estimate can belong to the preceding block during signal loss.
-    publish_block(&pending, receiver.processed_tick == pending.nav.tick ? receiver.date : 0);
+    publish_block(&pending, receiver.processed_tick == pending.nav.tick ? receiver.processed_epoch : 0);
     pending.nav.tick = 0;
 }
 
@@ -452,13 +456,12 @@ static void uart_task(void *arg)
             memset(&pending, 0, sizeof pending);
             // The capture counter and esp_timer need a new alignment after sleep.
             int baud = receiver.baud;
-            uint32_t revision = receiver.nmea_map.revision;
             double delay = receiver.delay;
             int serial_delay = receiver.serial_delay;
             double ppm = receiver.cal_tick ? receiver.pps.rate : receiver.initial_ppm;
             memset(&receiver, 0, sizeof receiver);
-            receiver.nmea_map.revision = revision + 1;
-            receiver.nmea_map.baud = receiver.baud = baud;
+            receiver.baud = baud;
+            publish_local();
             receiver.bias = CONFIG_FARID_BIAS_MS * 1000;
             receiver.calibration = settings.calibration;
             receiver.initial_ppm = ppm;

@@ -88,7 +88,9 @@ with tempfile.TemporaryDirectory() as tmp:
             cli("cp", "local/config.json", ":")
             cli("cp", "local/config.json", ":")
             assert cli("ls") == b"config.json\nnav_track.csv\n"
-            for bad in (valid.replace(b'"ntp_broadcast": 16', b'"ntp_broadcast": -1'),
+            for bad in (valid.replace(b'"rx": 1', b'"rx": 2'),
+                        valid.replace(b'"tx": 0', b'"tx": -1'),
+                        valid.replace(b'"ntp_broadcast": 16', b'"ntp_broadcast": -1'),
                         valid.replace(b'"ntp_listen": 1', b'"ntp_listen": 2'),
                         valid.replace(b'48.2', b'91'), valid.replace(b'"longitude"', b'"missing"'),
                         b"{}", b"{" * 300, valid.replace(b'"sf": 7', b'"sf": 13'),
