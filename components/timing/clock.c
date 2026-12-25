@@ -339,7 +339,7 @@ static void serial_sample(receiver_t *r, serial_clock_t *s, int64_t tick, int64_
     clock_publish(m, &current, prior, m->ppb);
     m->baseline_us = tick - s->start;
     m->nmea_error = bound(3 * sqrt(bias + noise + square(span) * current.yy));
-    m->latency = r->serial_delay;
+    m->latency = 0;
 }
 
 void discipline(receiver_t *r, int64_t utc, int64_t tick, source_t src)

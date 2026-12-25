@@ -114,13 +114,24 @@ void reboot_request(void (*accepted)(void))
     assert(!strcmp(settings.ntp_server, "ntp.example.org"));
     assert(writes == 3);
     mapping_t m = {.baud = 115200, .source = PPS, .calibrated = true, .latency = 1234, .ppb = -123};
-    save_clock(m);
-    save_clock(m);
+    calibration_t offsets;
+    restore_offsets(&offsets);
+    offsets.baud = 115200;
+    offsets.entries[SAT_SLOT] = (offset_t){.ns = -3456789, .floor_us = 10000, .valid = true};
+    offsets.entries[RADIO_SLOT] = (offset_t){.ns = 751, .peer = 42, .valid = true};
+    save_clock(m, &offsets);
+    save_clock(m, &offsets);
     assert(writes == 4);
     load_settings();
     receiver_t r = {.baud = 115200};
     restore_clock(&r);
-    assert(r.delay == 1234 && r.serial_delay == 1234 && r.initial_ppm == -0.123);
+    restore_offsets(&offsets);
+    assert(offsets.entries[SAT_SLOT].ns == -3456789 && offsets.entries[SAT_SLOT].valid);
+    assert(offsets.entries[RADIO_SLOT].ns == 751 && offsets.entries[RADIO_SLOT].peer == 42);
+    settings.lora_sf++;
+    restore_offsets(&offsets);
+    assert(!offsets.entries[RADIO_SLOT].valid);
+    assert(r.delay == 1234 && r.initial_ppm == -0.123);
     accepted();
     _exit(0);
 }

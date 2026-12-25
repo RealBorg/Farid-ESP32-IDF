@@ -94,6 +94,8 @@ static bool update(ntp_peer_t *s, source_t source, uint32_t ip, const uint8_t *p
                       .root_delay = root > 0 ? root : 0};
     clock_publish(&next, &s->fit, prior, s->map.ppb);
     next.reference_utc = next.utc;
+    next.observation_ns = utc;
+    next.event_ns = local;
     next.uncertainty += (get32(p + 8) * SECOND + 65535) / 65536 + (source == RADIO_TIME ? 1000 : 2);
     s->map = next;
     s->local = local;
@@ -178,6 +180,10 @@ bool radio_sample(ntp_peer_t *s, uint32_t self, uint8_t net, const uint8_t *f, s
                   llabs((tx - prev) - (rx - s->previous_rx)) < NTP_NS / 4;
     bool ok = paired && update(s, RADIO_TIME, ip, p, s->previous_rx, prev, 0, rx + 2 * interval);
     s->ip = ip;
+    bool sender = p[1] == 1 && !memcmp(p + 12, "PPS", 4) && get32(p + 8) <= 65;
+    if (ok)
+        s->map.pps_sender = sender && s->previous_pps_sender;
+    s->previous_pps_sender = sender;
     if (ok && s->previous_pps_ns) {
         s->map.pps_comparison = true;
         s->map.rx_minus_tx_ns = s->previous_pps_ns - prev;
@@ -214,7 +220,8 @@ static unsigned best(const clock_bank_t *b, unsigned start, unsigned incumbent)
         const mapping_t *m = &b->clocks[i];
         if (!m->source)
             continue;
-        uint64_t d = root_distance_us(m, b->now);
+        mapping_t candidate = serving_clock(b, i);
+        uint64_t d = root_distance_us(&candidate, b->now);
         if (i == incumbent)
             current = d;
         if (d < score ||
@@ -256,15 +263,123 @@ unsigned local_slot(const clock_bank_t *b, int64_t now)
     return slot;
 }
 
-// Only serve the aligned copy. Raw observations and the independent
-// long-baseline NMEA estimator stay available for comparison.
+// Interleaved LoRa frames date the previous edge. Keep its independent
+// IP comparison even if another NTP poll arrives before the follow-up.
+void capture_ip_reference(clock_bank_t *b, unsigned slot, int64_t edge)
+{
+    if (slot < RADIO_SLOT || slot >= CLOCK_COUNT)
+        return;
+    unsigned i = slot - RADIO_SLOT;
+    const mapping_t *ip = &b->clocks[IP_SLOT];
+    int64_t t = edge / 1000;
+    b->ip_at_rx[i].edge = 0;
+    if (ip->samples < 3 || !fresh(*ip, t) || t - ip->tick > 65 * SECOND ||
+        root_distance_us(ip, t) > 5000)
+        return;
+    b->ip_at_rx[i].edge = edge;
+    b->ip_at_rx[i].utc = utc_ns_at(ip, t) + edge % 1000;
+    b->ip_at_rx[i].poll = ip->tick;
+    b->ip_at_rx[i].peer = ip->upstream;
+}
+
+// Learn from uncorrected observations only. Never feed an offset into its own fit.
+void learn_offset(clock_bank_t *b, unsigned slot, int64_t now, int manual_us)
+{
+    if (slot >= CLOCK_COUNT || slot < SAT_SLOT || slot == IP_SLOT)
+        return;
+    mapping_t *m = &b->clocks[slot];
+    learner_t *l = &b->offsets[slot];
+    bool radio = slot >= RADIO_SLOT;
+    if (!fresh(*m, now))
+        return;
+    if (radio && l->value.peer != m->upstream)
+        *l = (learner_t){.value.peer = m->upstream};
+    const mapping_t *pps = &b->clocks[PPS_SLOT], *ip = &b->clocks[IP_SLOT];
+    int64_t error, ref;
+    source_t training;
+    unsigned floor_us = 0;
+    if (radio && m->pps_comparison && m->pps_sender) {
+        error = m->rx_minus_tx_ns;
+        ref = m->event_ns;
+        training = PPS;
+    } else if (!radio && pps->source == PPS && pps->pps_tick &&
+               m->tick >= pps->tick && m->tick - pps->tick <= 30 * SECOND &&
+               dispersion_us(pps, m->tick) <= 1000) {
+        // Includes brief PPS holdover across quality transitions.
+        error = utc_ns_at(pps, m->tick) - (m->raw + m->tick - manual_us) * 1000;
+        ref = m->tick;
+        training = PPS;
+    } else {
+        // At most one comparison per independent IP poll. Never downgrade
+        // a PPS calibration to a network calibration.
+        if (l->value.valid && !l->value.floor_us)
+            return;
+        if (radio) {
+            unsigned i = slot - RADIO_SLOT;
+            if (!m->pps_sender || !m->event_ns || b->ip_at_rx[i].edge != m->event_ns ||
+                b->ip_at_rx[i].peer == m->upstream)
+                return;
+            error = b->ip_at_rx[i].utc - m->observation_ns;
+            ref = b->ip_at_rx[i].poll;
+        } else {
+            if (!fresh(*ip, now) || ip->samples < 3 || ip->tick > m->tick ||
+                m->tick - ip->tick > 65 * SECOND || root_distance_us(ip, m->tick) > 10000)
+                return;
+            error = utc_ns_at(ip, m->tick) - (m->raw + m->tick - manual_us) * 1000;
+            ref = ip->tick;
+        }
+        training = IP_TIME;
+        floor_us = radio ? 5000 : 10000;
+    }
+    if (l->training != training) {
+        l->training = training;
+        l->count = 0;
+        l->last_reference = 0;
+    }
+    if (ref <= l->last_reference || llabs(error) > (radio ? 20000000 : 150000000))
+        return;
+    l->last_reference = ref;
+    unsigned i = l->count++;
+    while (i && l->batch[i-1] > error) {
+        l->batch[i] = l->batch[i-1];
+        i--;
+    }
+    l->batch[i] = (int32_t)error;
+    if (l->count < 9)
+        return;
+    l->count = 0;
+    int32_t median = l->batch[4];
+    // Require a compact central seven. Apply a deadband to avoid chasing jitter.
+    if (l->batch[7] - l->batch[1] > (radio ? 2000000 : 20000000))
+        return;
+    if (l->value.valid && floor_us == l->value.floor_us &&
+        llabs((int64_t)median - l->value.ns) < (radio ? 1000 : 250000))
+        return;
+    l->value = (offset_t){.valid = true, .peer = m->upstream, .ns = median,
+                          .floor_us = floor_us};
+    b->ranked_at = 0;
+}
+
 mapping_t serving_clock(const clock_bank_t *b, unsigned slot)
 {
     mapping_t m = b->clocks[slot];
-    if (slot == b->correction_slot && slot >= SAT_SLOT && slot < IP_SLOT && b->nmea_correction_us) {
-        m.utc += b->nmea_correction_us;
-        m.reference_utc += b->nmea_correction_us;
-    }
+    const offset_t *offset = &b->offsets[slot].value;
+    if (offset->valid && m.source && offset->peer == m.upstream &&
+        ((slot >= SAT_SLOT && slot < IP_SLOT) || slot >= RADIO_SLOT)) {
+        m.applied_ns = offset->ns;
+        m.uncertainty += offset->floor_us;
+        if (m.nmea_error)
+            m.nmea_error += offset->floor_us;
+        m.calibrated = true;
+    } else if (slot == b->correction_slot && slot >= SAT_SLOT && slot < IP_SLOT)
+        m.applied_ns = b->nmea_correction_us * 1000;
+    if (!m.applied_ns)
+        return m;
+    int64_t ns = (int64_t)m.fraction_ns + m.applied_ns;
+    int32_t us = (ns + (ns >= 0 ? 500 : -500)) / 1000;
+    m.utc += us;
+    m.reference_utc += us;
+    m.fraction_ns = ns - 1000 * us;
     return m;
 }
 
@@ -302,6 +417,8 @@ void maintain_clocks(clock_bank_t *b, int64_t now)
         int64_t delta = utc_at(*p, now) - utc_at(*s, now);
         b->nmea_correction_us = llabs(delta) < SECOND / 4 ? (int32_t)delta : 0;
     }
+    if (b->offsets[serial].value.valid)
+        b->nmea_correction_us = 0;
     b->serial_revision = s->revision;
     b->pulse_sigma_ns = p->pps_input_ns;
     b->live_mask = mask;

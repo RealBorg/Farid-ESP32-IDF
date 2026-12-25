@@ -1,4 +1,5 @@
 #include "casic.h"
+#include "observations.h"
 #include "controls.h"
 #include "ntp_client.h"
 #include "block.h"
@@ -32,15 +33,68 @@ static clock_bank_t bank;
 static SemaphoreHandle_t bank_lock;
 static uint32_t generation, last_revision, last_peer;
 static source_t last_source;
+static int32_t last_applied;
+static int64_t last_edge_ns;
+static calibration_t offsets;
+
+void checkpoint_clocks(void)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    calibration_t snapshot = offsets;
+    mapping_t m = bank.clocks[PPS_SLOT];
+    xSemaphoreGive(bank_lock);
+    if (!fresh(m, esp_timer_get_time()))
+        m = (mapping_t){0};
+    save_clock(m, &snapshot);
+}
+
+// Persist peer identities independently of the radio's transient slot order.
+static void calibrate_slot(unsigned slot)
+{
+    mapping_t *m = bank.clocks + slot;
+    learner_t *l = bank.offsets + slot;
+    unsigned key = slot;
+    if (slot >= RADIO_SLOT) {
+        key = CLOCK_COUNT;
+        for (unsigned i = RADIO_SLOT; i < CLOCK_COUNT; i++) {
+            if (offsets.entries[i].peer == m->upstream) {
+                key = i;
+                break;
+            }
+            if (!offsets.entries[i].valid)
+                key = i;
+        }
+        if (key == CLOCK_COUNT)
+            key = slot;
+        if (l->value.peer != m->upstream)
+            *l = (learner_t){0};
+    } else if (offsets.baud != m->baud) {
+        offsets.baud = m->baud;
+        for (unsigned i = SAT_SLOT; i < IP_SLOT; i++) {
+            offsets.entries[i] = (offset_t){0};
+            bank.offsets[i] = (learner_t){0};
+        }
+    }
+    if (!l->value.valid && offsets.entries[key].peer == m->upstream)
+        l->value = offsets.entries[key];
+    learn_offset(&bank, slot, esp_timer_get_time(), settings.calibration);
+    if (l->value.valid)
+        offsets.entries[key] = l->value;
+}
 
 // Caller owns bank_lock. Keep only the selected value on the packet path.
 static void publish_selection(void)
 {
     unsigned previous_mask = bank.live_mask;
     maintain_clocks(&bank, esp_timer_get_time());
+    for (unsigned i = 0; i < CLOCK_COUNT; i++)
+        if ((previous_mask ^ bank.live_mask) & (1U << i))
+            observe(i, bank.live_mask & (1U << i) ? "acquired" : "lost",
+                    bank.now * 1000, 0, 0, bank.clocks[i].upstream);
     mapping_t m = serving_clock(&bank, bank.selected);
     if (((previous_mask ^ bank.live_mask) & (1U << bank.selected)) || m.source != last_source ||
-        m.upstream != last_peer || m.revision != last_revision) {
+        m.upstream != last_peer || m.revision != last_revision || m.applied_ns != last_applied) {
+        last_applied = m.applied_ns;
         last_source = m.source;
         last_peer = m.upstream;
         last_revision = m.revision;
@@ -64,15 +118,33 @@ static void publish_local(void)
     xSemaphoreTake(bank_lock, portMAX_DELAY);
     if (bank.clocks[PPS_SLOT].revision != receiver.pulse_map.revision)
         bank.ranked_at = 0;
+    if (receiver.pulse_map.tick > bank.clocks[PPS_SLOT].tick)
+        observe(PPS_SLOT, "pair", receiver.paired == (last_edge_ns + 500) / 1000 ?
+                last_edge_ns : receiver.paired * 1000, receiver.paired_epoch * NTP_NS, 0, 0);
     bank.clocks[PPS_SLOT] = receiver.pulse_map;
+    unsigned updated = RTC_SLOT;
     for (unsigned i = RTC_SLOT; i < IP_SLOT; i++) {
         const mapping_t *m = &receiver.serial[i - RTC_SLOT].map;
         if (bank.clocks[i].revision != m->revision)
             bank.ranked_at = 0;
+        if (m->tick > bank.clocks[i].tick) {
+            updated = i;
+            int64_t start = m->tick - m->wire;
+            observe(i, "gga", start * 1000, (start + m->raw - settings.calibration) * 1000, 0, 0);
+        }
         bank.clocks[i] = *m;
         bank.clocks[i].baud = receiver.baud;
     }
+    if (updated >= SAT_SLOT)
+        calibrate_slot(updated);
     publish_selection();
+    xSemaphoreGive(bank_lock);
+}
+
+void remember_radio_reference(unsigned slot, int64_t edge)
+{
+    xSemaphoreTake(bank_lock, portMAX_DELAY);
+    capture_ip_reference(&bank, slot, edge);
     xSemaphoreGive(bank_lock);
 }
 
@@ -83,7 +155,16 @@ void remote_time(unsigned slot, mapping_t m)
     xSemaphoreTake(bank_lock, portMAX_DELAY);
     if (bank.clocks[slot].upstream != m.upstream || bank.clocks[slot].revision != m.revision)
         bank.ranked_at = 0;
+    if (bank.clocks[slot].upstream != m.upstream && (bank.live_mask & (1U << slot))) {
+        observe(slot, "lost", esp_timer_get_time() * 1000, 0, 0, bank.clocks[slot].upstream);
+        bank.live_mask &= ~(1U << slot);
+    }
     bank.clocks[slot] = m;
+    if (m.source) {
+        observe(slot, slot == IP_SLOT ? "ntp" : "lora", m.event_ns, m.observation_ns, 0, m.upstream);
+        if (slot >= RADIO_SLOT)
+            calibrate_slot(slot);
+    }
     publish_selection();
     xSemaphoreGive(bank_lock);
 }
@@ -91,7 +172,7 @@ void remote_time(unsigned slot, mapping_t m)
 mapping_t nmea_snapshot(void)
 {
     xSemaphoreTake(bank_lock, portMAX_DELAY);
-    mapping_t m = bank.clocks[serial_slot(&bank)];
+    mapping_t m = serving_clock(&bank, serial_slot(&bank));
     xSemaphoreGive(bank_lock);
     return m;
 }
@@ -150,7 +231,6 @@ static int64_t anchor_us;
 static bool aligned;
 static mcpwm_cap_channel_handle_t channel, dio;
 static atomic_bool paused, asleep;
-static int64_t last_edge_ns;
 static struct {
     int64_t local, utc;
 } anchors[4];
@@ -176,7 +256,7 @@ void discard_radio_edges(void)
     xQueueReset(radio_edges);
 }
 
-int64_t radio_edge_ns(void)
+int64_t radio_edge_ns(bool tx, bool done)
 {
     uint32_t count;
     if (!aligned || !xQueueReceive(radio_edges, &count, 1))
@@ -187,6 +267,8 @@ int64_t radio_edge_ns(void)
         discard_radio_edges();
         return 0;
     }
+    if (done)
+        observe(CLOCK_COUNT, tx ? "tx" : "rx", stamp, 0, count, 0);
     return stamp;
 }
 
@@ -228,6 +310,7 @@ static void align_capture(void)
             xQueueReset(captures);
             ESP_ERROR_CHECK(mcpwm_capture_channel_enable(channel));
         }
+        observations_rate(per_us);
         ESP_LOGI("pps", "capture %u ticks/us, alignment window %" PRId64 " us", (unsigned)per_us,
                  after - before);
         return;
@@ -248,6 +331,9 @@ void receiver_pause(bool pause)
         ESP_ERROR_CHECK(mcpwm_capture_channel_disable(dio));
         aligned = false;
         xSemaphoreTake(bank_lock, portMAX_DELAY);
+        for (unsigned i = 0; i < CLOCK_COUNT; i++)
+            if (bank.live_mask & (1U << i))
+                observe(i, "lost", esp_timer_get_time() * 1000, 0, 0, bank.clocks[i].upstream);
         memset(&bank, 0, sizeof bank);
         generation++;
         publish_selection();
@@ -297,6 +383,7 @@ static void drain_pps(void)
     uint32_t count;
     while (xQueueReceive(captures, &count, 0)) {
         int64_t ns = edge_ns(count);
+        observe(PPS_SLOT, "pps", ns, 0, count, 0);
         int64_t t = (ns + 500) / 1000, now = esp_timer_get_time();
         if (now - t < 1500000 && t <= now + 100) {
             pulse(&receiver, t);
@@ -457,7 +544,6 @@ static void uart_task(void *arg)
             // The capture counter and esp_timer need a new alignment after sleep.
             int baud = receiver.baud;
             double delay = receiver.delay;
-            int serial_delay = receiver.serial_delay;
             double ppm = receiver.cal_tick ? receiver.pps.rate : receiver.initial_ppm;
             memset(&receiver, 0, sizeof receiver);
             receiver.baud = baud;
@@ -466,7 +552,6 @@ static void uart_task(void *arg)
             receiver.calibration = settings.calibration;
             receiver.initial_ppm = ppm;
             receiver.delay = delay;
-            receiver.serial_delay = serial_delay;
             portENTER_CRITICAL(&guard);
             activity = (activity_t){0};
             portEXIT_CRITICAL(&guard);
@@ -566,6 +651,7 @@ static void uart_task(void *arg)
 }
 void receiver_start(void)
 {
+    restore_offsets(&offsets);
     bank_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(bank_lock ? ESP_OK : ESP_ERR_NO_MEM);
     start_capture();

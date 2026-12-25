@@ -1,6 +1,6 @@
 #pragma once
 #include "esp_netif.h"
-#include "timing.h"
+#include "ntp_client.h"
 
 typedef struct {
     char ssid[33], password[65];
@@ -22,7 +22,12 @@ typedef struct {
 extern settings_t settings; // Immutable after startup.
 void load_settings(void);
 void restore_clock(receiver_t *r);
-void save_clock(mapping_t m);
+typedef struct {
+    uint32_t baud, profile;
+    offset_t entries[CLOCK_COUNT];
+} calibration_t;
+void restore_offsets(calibration_t *out);
+void save_clock(mapping_t m, const calibration_t *offsets);
 
 #define CONFIG_LIMIT 4096
 char *config_read(void);

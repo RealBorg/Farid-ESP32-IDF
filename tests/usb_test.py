@@ -117,7 +117,10 @@ with tempfile.TemporaryDirectory() as tmp:
             cli("reboot")
             assert device.wait(timeout=2) == 0
             assert Path("config.json").read_bytes() == valid
-            assert json.loads(Path("clockstate.json").read_text()) == {
+            state = json.loads(Path("clockstate.json").read_text())
+            offsets = state.pop("offsets")
+            assert offsets["ns2"] == -3456789 and offsets["ns6"] == 751
+            assert state == {
                 "baud": 115200, "delay_us": 1234, "ppb": -123, "checkpoints": 1}
         finally:
             device.kill()

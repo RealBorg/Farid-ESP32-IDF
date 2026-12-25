@@ -154,7 +154,7 @@ the command. Only one program should use the port at a time.
   are optional. AP mode requires a static IP and WPA2 passphrase.
 - Set `gnss.baud` to the first speed to probe (default 115200), `gnss.pps` to
   1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
-  to the NMEA UTC estimate in addition to wire time and the fixed delay loaded at startup.
+  to the NMEA UTC estimate in addition to wire time and the learned correction for that mode.
   It never shifts PPS observations.
 - The firmware keeps the warm start estimate in a separate `clockstate.json`.
   Inspect it with `./faridctl cat clockstate.json` or download it with
@@ -282,7 +282,7 @@ duration such as `0d5h17m32s`. See `/sys_log` for the latest seven events, newes
 
 TIME STAT shows active receiver and service flags. Dispersion is the NTP
 packet's root dispersion rounded to microseconds. NMEA latency includes
-wire delay, the restored receiver latency and the manual calibration offset.
+wire delay, the active serial correction and the manual calibration offset.
 NAV and astronomy times are UTC. The NAV footer shows current time and
 omits seconds when space is tight.
 
@@ -500,9 +500,9 @@ the current clock mapping estimates UTC at the captured edge. The diagnostic
 event_ns is local monotonic time. event_utc_s and event_utc_ns give the
 corresponding transmitted timestamp in separate integer fields.
 
-This is experimental one-way LoRa time transfer. Radio processing delay
-and propagation are uncalibrated. The receiver currently assumes zero path
-correction and adds a provisional 1 ms dispersion allowance plus clock aging.
+This is experimental one-way LoRa time transfer. The receiver starts with
+zero path correction and learns a signed offset per peer. It retains the
+provisional 1 ms dispersion allowance plus clock aging even after learning.
 Event timestamps and virtual clock comparisons retain fractional
 microseconds. The UDP service still operates in microseconds. Neither sub-microsecond accuracy nor the
 dispersion model has been verified on hardware.
@@ -584,7 +584,8 @@ of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sourc
   changed estimate in `clockstate.json` while PPS is fresh and frequency sigma
   is at most 10 ppm. Delay, frequency and checkpoint count survive network
   changes. On reboot, matching baud allows a warm start with full initial
-  uncertainty. The learned serial delay is applied on the next matching startup. UTC and phase are never restored. UTC is virtual and independent of the OS RTC.
+  uncertainty. Learned offsets are checkpointed separately in the same file, even without
+  a current PPS lock. UTC and oscillator phase are never restored. UTC is virtual and independent of the OS RTC.
 - NTPv3/v4 server mode uses IPv4 and a fixed 16-client Xleave history keyed
   by IP. Send completion approximates stack handoff. Wi-Fi RX and TX
   timestamps are software estimates. Startup measures the smallest positive
@@ -629,7 +630,7 @@ alignment contribute additional uncertainty. NTP dispersion retains at
 least three times the receiver sigma. Only 3D observations update oscillator
 wander and receiver latency calibration. Quality changes trigger reranking.
 
-On PPS loss with live NMEA, the firmware projects both mappings to the
+On PPS loss with live NMEA and no learned offset for that mode, the firmware projects both mappings to the
 handoff tick and adds their signed difference to the served NMEA copy.
 It freezes the correction without changing either fit or reducing NMEA
 dispersion. The PPS anchor must be at most four seconds old, the serial
@@ -661,9 +662,9 @@ changes, correlated delays and bad UTC labels can exceed them.
 
 Each NMEA serial class measures long-term mean frequency with a constant-rate
 Kalman fit. It uses constant memory. A fixed serial delay shifts phase and
-cancels from the slope. The manual offset and restored delay stay fixed
-throughout the run. New PPS calibration measurements go to the checkpoint
-for a future startup. A 1 ms minimum observation sigma limits the influence
+cancels from the slope. The manual offset stays fixed throughout the run.
+Learned offsets affect only the served copy, keeping the slope independent
+of calibration updates. A 1 ms minimum observation sigma limits the influence
 of exceptionally quiet intervals on the frequency fit.
 
 The phase estimate projects the last nine serial offsets to the current
@@ -677,6 +678,72 @@ Oscillator temperature changes and aging can make the long-term mean
 differ from the current rate. Changes in receiver delay can mimic drift.
 The fit sigma assumes constant frequency and independent noise. It can
 underestimate the uncertainty of extrapolation during an outage.
+
+### Automatic path calibration
+
+Each receiver learns the signed correction **reference UTC minus raw UTC**.
+It adds the correction once when publishing a clock. A positive offset
+advances the served time. Changing a correction invalidates interleaved
+timestamp history. The independent phase and frequency fits stay intact.
+
+- NMEA_SAT, NMEA_2D and NMEA_3D learn separately at the detected baud.
+  The comparison removes the manual trim so it remains additive. The reference
+  is PPS at GGA reception, including up to 30 seconds of holdover when
+  modeled dispersion stays within 1 ms. NMEA_RTC remains unsynchronized.
+- LoRa compares the matched TxDone and RxDone edges. Training requires two
+  consecutive low-dispersion PPS broadcasts and uses local PPS interpolation
+  when available. The path correction follows the sender IPv4 address across
+  source changes. Changing channel, bandwidth, spreading factor, coding rate
+  or network ID invalidates stored radio offsets. Moving nodes can change
+  propagation delay. Allow time for recalibration after moving them.
+- Without local PPS, a fresh IP clock with at least three samples can train
+  once per poll. Maximum root distance is 10 ms for serial and 5 ms for radio.
+  A radio comparison uses the IP estimate saved at RxDone and excludes the
+  broadcaster itself as IP server. Network calibration adds the corresponding
+  allowance to dispersion and cannot overwrite PPS calibration. Use a trusted,
+  independent NTP server. Asymmetric delay or shared upstream errors can bias
+  these estimates.
+- Each batch uses nine observations. Errors above 150 ms for serial or 20 ms
+  for radio are rejected. The middle seven must span at most 20 ms or 2 ms,
+  respectively. A new median takes effect immediately, with a 250 µs serial
+  or 1 µs radio deadband. Changed offsets are saved every 15 minutes.
+  Older checkpoints seed only the 3D serial correction at matching baud.
+
+In `/time_stat.json`, compare `minus_selected_ns` with
+`corrected_minus_selected_ns` while an independent reference is selected.
+`learned_offset_ns` is null until available. `applied_offset_ns` includes
+any temporary handoff adjustment when no learned value exists.
+`calibration_samples` counts observations in the pending batch.
+`calibration_floor_us` gives the extra allowance for IP calibration.
+
+### Recording observations
+
+Run the standard-library Python collector on a host with HTTP access.
+
+```sh
+python3 collect.py --db timing.sqlite 192.168.1.104 192.168.1.106
+```
+
+It polls every five seconds by default. Use `--interval` to change this or
+`--once` for one pass. SQLite tables `batches` and `snapshots` retain the
+JSON responses and host receipt times. Collection resumes from the last
+committed cursor per host and handles reboot IDs. Raw events stay in a
+128-entry RAM ring on each board. A slow collector can lose events.
+
+`GET /observations.json?after=123` returns events after sequence 123.
+Check `boot`, `last` and `dropped` before joining batches. Each event has a
+global `seq`, a per-slot `slot_seq`, and the latest chip temperature in
+millidegrees Celsius or null. Slots 0–5 are PPS, RTC, SAT, 2D, 3D and IP.
+Slots 6–13 identify LoRa receivers by peer address and slot 14 holds shared
+DIO1 edges. Use the peer field when slots are reused.
+
+- `pps`, `tx` and `rx` carry the wrapping MCPWM counter in `ticks`.
+  `ticks_per_us` gives its scale. `local_ns` is extended monotonic time.
+- `pair` labels a PPS edge with UTC. `gga` gives the estimated start of the
+  GGA sentence and its untrimmed UTC label. `ntp` and `lora` give the
+  unfiltered midpoint or matched edge. `utc_ns` is full Unix nanoseconds,
+  zero when unavailable. Preserve it as a 64-bit integer.
+- `acquired` and `lost` mark changes in source eligibility.
 
 ### Reading /time_stat.json
 
@@ -706,8 +773,8 @@ A reads later. The following fields are available for each clock.
   establish absolute UTC accuracy.
 
 - `pps_input_sigma_ns` shows the assumed receiver noise for the current
-  PPS sample or null. `nmea_correction_us` is the signed adjustment to the
-  served serial copy. The top-level UTC includes the adjustment when NMEA
+  PPS sample or null. `nmea_correction_us` shows the temporary PPS handoff
+  adjustment when no learned offset exists. The top-level UTC includes the adjustment when NMEA
   wins. Per-clock UTC and pairwise differences retain the original fits.
 - `clocks` has seven keys: `NMEA_RTC`, `NMEA_SAT`, `NMEA_2D`, `NMEA_3D`,
   `NMEA_PPS`, `lora` and `ntp`. The old aggregate GNSS entry is removed.

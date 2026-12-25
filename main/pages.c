@@ -106,7 +106,7 @@ cJSON *page_data(int page, daily_t cache[2])
             NUM("frequency_ppb", m.ppb);
             if (serial.wire) {
                 NUM("wire_us", serial.wire);
-                NUM("latency_us", serial.wire + serial.latency + settings.calibration);
+                NUM("latency_us", serial.wire + serial.applied_ns / 1000 + settings.calibration);
             }
         }
         break;

@@ -58,7 +58,7 @@ static void pair_time(receiver_t *r)
     r->pps_input_ns = fix == 3 ? 10 : 0;
     if (!r->pps_input_ns)
         r->pulse_map.pps_invalid = true;
-    int64_t utc = r->date * SECOND + r->frac + r->wire + r->serial_delay + r->calibration;
+    int64_t utc = r->date * SECOND + r->frac + r->wire + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
     int64_t extra = lag - r->wire - r->frac;
     // Do not assign a buffered sentence to a newer pulse during date parsing.

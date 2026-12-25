@@ -63,7 +63,7 @@ static void test_radio(void)
     assert(broadcast_frame(f, ip, 9, m, SECOND, t + 16 * NTP_NS, t + 13, 16));
     s.previous_pps_ns = t + 813;
     assert(radio_sample(&s, self, 9, f, sizeof f, 17 * NTP_NS));
-    assert(s.map.pps_comparison && s.map.rx_minus_tx_ns == 800);
+    assert(s.map.pps_sender && s.map.pps_comparison && s.map.rx_minus_tx_ns == 800);
     assert(utc_ns_at(&s.map, SECOND) == t + 13);
     assert(s.utc == t + 13 && s.local == NTP_NS && s.map.source == RADIO_TIME &&
            s.map.stratum == 2);
@@ -125,8 +125,74 @@ static void handoff(void)
         assert(!b.nmea_correction_us);
     }
 }
+static void calibration(void)
+{
+    clock_bank_t b = {0};
+    const int64_t epoch = 1800000000LL * SECOND;
+    mapping_t *p = &b.clocks[PPS_SLOT], *s = &b.clocks[FIX3_SLOT];
+    for (int i = 1; i <= 10; i++) {
+        int64_t t = i * SECOND;
+        *p = (mapping_t){.source = PPS, .tick = t, .pps_tick = t, .utc = epoch + t};
+        *s = (mapping_t){.source = FIX, .satellite = true, .tick = t,
+                         .raw = epoch - (i == 1 ? SECOND : i == 2 ? 99000 : 42000) + 10,
+                         .utc = epoch + t - 42000 + 10};
+        learn_offset(&b, FIX3_SLOT, t, 10);
+        if (i < 10)
+            assert(!b.offsets[FIX3_SLOT].value.valid);
+    }
+    assert(b.offsets[FIX3_SLOT].value.ns == 42000000);
+    assert(!b.offsets[SAT_SLOT].value.valid && !b.offsets[FIX2_SLOT].value.valid);
+    p->pps_invalid = true;
+    maintain_clocks(&b, s->tick);
+    assert(b.selected == FIX3_SLOT);
+    for (int i = 0; i < 2; i++)
+        assert(serving_clock(&b, b.selected).utc == p->utc + 10);
+    assert(s->utc == p->utc - 41990);
+
+    mapping_t *r = &b.clocks[RADIO_SLOT];
+    *r = (mapping_t){.source = RADIO_TIME, .upstream = address(104), .tick = SECOND,
+                     .utc = epoch, .valid_until = 100 * SECOND, .pps_sender = true,
+                     .pps_comparison = true, .rx_minus_tx_ns = 1751};
+    for (int i = 1; i <= 9; i++) {
+        r->event_ns = i * NTP_NS;
+        learn_offset(&b, RADIO_SLOT, i * SECOND, 0);
+    }
+    mapping_t corrected = serving_clock(&b, RADIO_SLOT);
+    assert(utc_ns_at(&corrected, SECOND) == epoch * 1000 + 1751);
+    r->pps_sender = false;
+    assert(serving_clock(&b, RADIO_SLOT).applied_ns == 1751);
+    r->pps_sender = true;
+    r->upstream = address(107);
+    assert(!serving_clock(&b, RADIO_SLOT).applied_ns);
+    learn_offset(&b, RADIO_SLOT, 10 * SECOND, 0);
+    assert(!b.offsets[RADIO_SLOT].value.valid);
+
+    b = (clock_bank_t){0};
+    for (int i = 1; i <= 9; i++) {
+        int64_t t = i * SECOND;
+        b.clocks[IP_SLOT] = (mapping_t){.source = IP_TIME, .samples = 3, .tick = t,
+            .utc = epoch + t, .valid_until = t + SECOND, .upstream = address(11)};
+        b.clocks[SAT_SLOT] = (mapping_t){.source = SIGNAL, .tick = t, .satellite = true,
+            .raw = epoch + 5000, .utc = epoch + t + 5000};
+        *r = (mapping_t){.source = RADIO_TIME, .upstream = address(104), .tick = t,
+            .event_ns = t * 1000 + 123, .observation_ns = (epoch + t) * 1000 + 1123,
+            .valid_until = t + SECOND, .pps_sender = true};
+        capture_ip_reference(&b, RADIO_SLOT, r->event_ns);
+        for (int j = 0; j < 3; j++) {
+            learn_offset(&b, SAT_SLOT, t, 0);
+            learn_offset(&b, RADIO_SLOT, t, 0);
+        }
+        if (i < 9)
+            assert(!b.offsets[SAT_SLOT].value.valid && !b.offsets[RADIO_SLOT].value.valid);
+    }
+    assert(serving_clock(&b, SAT_SLOT).applied_ns == -5000000);
+    assert(serving_clock(&b, SAT_SLOT).uncertainty == 10000);
+    assert(serving_clock(&b, RADIO_SLOT).applied_ns == -1000);
+}
+
 int main(void)
 {
+    calibration();
     clock_bank_t local = {0};
     local.clocks[RTC_SLOT] = (mapping_t){.tick = SECOND, .source = COARSE};
     maintain_clocks(&local, SECOND);

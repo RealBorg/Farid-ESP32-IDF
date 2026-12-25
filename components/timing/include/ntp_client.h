@@ -9,6 +9,7 @@ typedef struct {
     clock_fit_t fit;
     int64_t previous_pps_ns;
     int64_t local, utc, previous_rx, previous_tx;
+    bool previous_pps_sender;
     uint32_t ip;
 } ntp_peer_t;
 void ntp_stamp_ns(uint8_t *p, int64_t ns);
@@ -33,6 +34,26 @@ enum {
     CLOCK_COUNT = RADIO_SLOT + RADIO_PEERS
 };
 typedef struct {
+    uint32_t peer;
+    int32_t ns;
+    uint32_t floor_us;
+    bool valid;
+} offset_t;
+
+typedef struct {
+    offset_t value;
+    int32_t batch[9];
+    unsigned count;
+    int64_t last_reference;
+    source_t training;
+} learner_t;
+
+typedef struct {
+    struct {
+        int64_t edge, utc, poll;
+        uint32_t peer;
+    } ip_at_rx[RADIO_PEERS];
+    learner_t offsets[CLOCK_COUNT];
     mapping_t clocks[CLOCK_COUNT];
     unsigned selected, radio, live_mask;
     int64_t now, ranked_at;
@@ -40,6 +61,8 @@ typedef struct {
     unsigned correction_slot;
     uint32_t serial_revision, pulse_sigma_ns;
 } clock_bank_t;
+void capture_ip_reference(clock_bank_t *b, unsigned slot, int64_t edge);
+void learn_offset(clock_bank_t *b, unsigned slot, int64_t now, int manual_us);
 uint64_t root_distance_us(const mapping_t *m, int64_t tick);
 mapping_t serving_clock(const clock_bank_t *bank, unsigned slot);
 unsigned serial_slot(const clock_bank_t *bank);

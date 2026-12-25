@@ -36,6 +36,7 @@ int main(void)
     serial.uncertainty = 45000;
     serial.utc -= 30;
     b.clocks[SAT_SLOT] = serial;
+    b.offsets[SAT_SLOT].value = (offset_t){.valid = true, .ns = 30000};
     for (unsigned i = IP_SLOT; i < CLOCK_COUNT; i++) {
         mapping_t m = g;
         m.source = i == IP_SLOT ? IP_TIME : RADIO_TIME;

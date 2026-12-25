@@ -32,12 +32,13 @@ static int rssi, snr;
 // IRQ status to classify the latched edge, never timestamp the SPI poll.
 static ntp_peer_t peers[RADIO_PEERS];
 static int64_t previous_tx, previous_edge, next_slot;
+static int32_t previous_applied;
 static uint32_t previous_revision, previous_ip, previous_upstream;
 static source_t previous_source;
 static bool same_reference(mapping_t m)
 {
     return m.revision == previous_revision && m.source == previous_source &&
-           m.upstream == previous_upstream;
+           m.upstream == previous_upstream && m.applied_ns == previous_applied;
 }
 static bool timing_tx;
 static atomic_uint tx_edges, rx_edges, ntp_samples, ntp_sent, missed_edges;
@@ -79,6 +80,8 @@ static void receive_time(const uint8_t *frame, int64_t edge)
         ntp_samples++;
         remote_time(RADIO_SLOT + (slot - peers), candidate.map);
     }
+    if (candidate.previous_rx == edge)
+        remember_radio_reference(RADIO_SLOT + (slot - peers), edge);
 }
 
 static bool scheduled(packet_t *p)
@@ -127,6 +130,7 @@ static bool scheduled(packet_t *p)
     if (!same_reference(m) || previous_ip != ip)
         previous_tx = previous_edge = 0;
     previous_revision = m.revision;
+    previous_applied = m.applied_ns;
     previous_upstream = m.upstream;
     previous_source = m.source;
     previous_ip = ip;
@@ -251,7 +255,7 @@ static bool poll_radio(bool *busy)
         return false;
     bool done = *busy ? (irq[1] & 1) : (irq[1] & 2);
     // Error and timeout IRQs also raise DIO1. Consume their edges too.
-    int64_t edge = gpio_get_level(14) ? radio_edge_ns() : 0;
+    int64_t edge = gpio_get_level(14) ? radio_edge_ns(*busy, done) : 0;
     if (!done)
         edge = 0;
     if (done && !edge)

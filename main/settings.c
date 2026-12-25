@@ -106,6 +106,50 @@ typedef struct {
     int32_t delay, ppb;
 } checkpoint_t;
 static checkpoint_t saved, boot;
+static calibration_t persisted;
+
+static uint32_t radio_profile(void)
+{
+    return settings.lora_channel | (settings.lora_bw << 7) | (settings.lora_sf << 9) |
+           (settings.lora_cr << 13) | ((uint32_t)settings.lora_netid << 16);
+}
+
+void restore_offsets(calibration_t *out)
+{
+    *out = persisted;
+    out->profile = radio_profile();
+    if (out->profile != persisted.profile)
+        memset(out->entries + RADIO_SLOT, 0, RADIO_PEERS * sizeof(offset_t));
+}
+
+static void decode_offsets(cJSON *obj)
+{
+    if (!cJSON_IsObject(obj))
+        return;
+    cJSON *baud = KEY(obj, "baud"), *profile = KEY(obj, "profile");
+    if (!integer(baud, 0, 115200) || !integer(profile, 0, UINT32_MAX))
+        return;
+    persisted.baud = baud->valuedouble;
+    persisted.profile = profile->valuedouble;
+    for (unsigned i = SAT_SLOT; i < CLOCK_COUNT; i++) {
+        if (i == IP_SLOT)
+            continue;
+        char key[24];
+        snprintf(key, sizeof key, "ns%u", i);
+        cJSON *ns = KEY(obj, key);
+        snprintf(key, sizeof key, "peer%u", i);
+        cJSON *peer = KEY(obj, key);
+        snprintf(key, sizeof key, "floor%u", i);
+        cJSON *floor = KEY(obj, key);
+        bool radio = i >= RADIO_SLOT;
+        int limit = radio ? 20000000 : 150000000;
+        if (integer(ns, -limit, limit) && integer(peer, radio ? 1 : 0, radio ? UINT32_MAX : 0) &&
+            integer(floor, 0, 10000) &&
+            (!floor->valuedouble || floor->valuedouble == (radio ? 5000 : 10000)))
+            persisted.entries[i] = (offset_t){.valid = true, .peer = peer->valuedouble,
+                .ns = ns->valuedouble, .floor_us = floor->valuedouble};
+    }
+}
 
 static bool read_home(cJSON *home, settings_t *s)
 {
@@ -165,9 +209,12 @@ static bool decode(cJSON *root, settings_t *s)
 
 static bool decode_clock(cJSON *clock, checkpoint_t *c)
 {
-    if (!fields(clock, "baud checkpoints delay_us ppb") || cJSON_GetArraySize(clock) != 4)
+    if (!fields(clock, "baud checkpoints delay_us ppb offsets") ||
+        cJSON_GetArraySize(clock) != 4 + (KEY(clock, "offsets") != NULL))
         return false;
-    NUM(clock, "baud", c->baud, 4800, 115200);
+    NUM(clock, "baud", c->baud, 0, 115200);
+    if (c->baud && c->baud < 4800)
+        return false;
     NUM(clock, "checkpoints", c->checkpoints, 0, UINT32_MAX);
     NUM(clock, "delay_us", c->delay, -250500, 250500);
     NUM(clock, "ppb", c->ppb, -500000, 500000);
@@ -271,7 +318,17 @@ void load_settings(void)
     root = parse(data);
     free(data);
     checkpoint_t c = {0};
-    saved = boot = decode_clock(root, &c) ? c : (checkpoint_t){0};
+    persisted = (calibration_t){0};
+    saved = boot = (checkpoint_t){0};
+    if (decode_clock(root, &c)) {
+        saved = boot = c;
+        if (KEY(root, "offsets"))
+            decode_offsets(KEY(root, "offsets"));
+        else if (boot.baud && abs(boot.delay) <= 150000) {
+            persisted.baud = boot.baud;
+            persisted.entries[FIX3_SLOT] = (offset_t){.valid = true, .ns = boot.delay * 1000};
+        }
+    }
     cJSON_Delete(root);
 }
 
@@ -279,24 +336,55 @@ void restore_clock(receiver_t *r)
 {
     if (!boot.baud || boot.baud != (uint32_t)r->baud)
         return;
-    r->serial_delay = boot.delay;
     r->delay = boot.delay;
     r->initial_ppm = boot.ppb / 1000.;
     ESP_LOGI("state", "Restored PPS checkpoint %u", (unsigned)boot.checkpoints);
 }
 
-void save_clock(mapping_t m)
+void save_clock(mapping_t m, const calibration_t *offsets)
 {
-    if (m.source != PPS || !m.calibrated || m.rate_sigma_ppb > 10000 ||
-        (saved.baud == m.baud && saved.delay == m.latency && saved.ppb == m.ppb))
+    checkpoint_t c = saved;
+    bool changed = false;
+    if (m.source == PPS && m.calibrated && m.rate_sigma_ppb <= 10000 &&
+        (saved.baud != m.baud || saved.delay != m.latency || saved.ppb != m.ppb)) {
+        c = (checkpoint_t){m.baud, saved.checkpoints + 1, m.latency, m.ppb};
+        changed = true;
+    }
+    for (unsigned i = SAT_SLOT; i < CLOCK_COUNT; i++) {
+        const offset_t *a = offsets->entries + i, *b = persisted.entries + i;
+        if (a->valid != b->valid || (a->valid && (a->peer != b->peer || a->ns != b->ns ||
+            a->floor_us != b->floor_us || (i >= RADIO_SLOT ? offsets->profile != persisted.profile
+                                                         : offsets->baud != persisted.baud))))
+            changed = true;
+    }
+    if (!changed)
         return;
-    checkpoint_t c = {m.baud, saved.checkpoints + 1, m.latency, m.ppb};
-    char out[128];
-    int n = snprintf(
-        out, sizeof out, "{\"baud\":%lu,\"checkpoints\":%lu,\"delay_us\":%ld,\"ppb\":%ld}\n",
-        (unsigned long)c.baud, (unsigned long)c.checkpoints, (long)c.delay, (long)c.ppb);
-    if (n > 0 && (size_t)n < sizeof out && !write_json(CLOCK_PATH, out))
+    // One housekeeping writer. Assemble the entire checkpoint before opening flash.
+    static char out[1536];
+    int n = snprintf(out, sizeof out,
+        "{\"baud\":%lu,\"checkpoints\":%lu,\"delay_us\":%ld,\"ppb\":%ld,"
+        "\"offsets\":{\"baud\":%lu,\"profile\":%lu",
+        (unsigned long)c.baud, (unsigned long)c.checkpoints, (long)c.delay, (long)c.ppb,
+        (unsigned long)offsets->baud, (unsigned long)offsets->profile);
+    for (unsigned i = SAT_SLOT; i < CLOCK_COUNT; i++) {
+        const offset_t *a = offsets->entries + i;
+        if (!a->valid)
+            continue;
+        if (n < 0 || (size_t)n >= sizeof out)
+            return;
+        int k = snprintf(out + n, sizeof out - n,
+            ",\"ns%u\":%ld,\"peer%u\":%lu,\"floor%u\":%lu", i, (long)a->ns,
+            i, (unsigned long)a->peer, i, (unsigned long)a->floor_us);
+        if (k < 0)
+            return;
+        n += k;
+    }
+    if (n < 0 || (size_t)n > sizeof out - 4)
+        return;
+    strcpy(out + n, "}}\n");
+    if (!write_json(CLOCK_PATH, out)) {
         saved = c;
-    else
+        persisted = *offsets;
+    } else
         ESP_LOGW("state", "Checkpoint failed");
 }

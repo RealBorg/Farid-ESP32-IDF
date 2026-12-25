@@ -1,3 +1,4 @@
+#include "observations.h"
 #include "pages.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -141,6 +142,7 @@ void app_main(void)
     ESP_LOGI("ntp", "Measured clock precision 2^%d seconds", ntp_precision);
     tracks_init();
     load_settings();
+    observations_init();
     battery_sample();
     housekeeping = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(housekeeping ? ESP_OK : ESP_ERR_NO_MEM);
@@ -174,12 +176,11 @@ void app_main(void)
         }
         if (now >= sample) {
             battery_sample();
+            observations_temperature();
             sample = now + 10 * SECOND;
         }
         if (now >= save) {
-            mapping_t m = gnss_snapshot();
-            if (fresh(m, esp_timer_get_time()))
-                save_clock(m);
+            checkpoint_clocks();
             save = now + 900 * SECOND;
         }
         xSemaphoreGive(housekeeping);

@@ -4,6 +4,7 @@
 #include "freertos/semphr.h"
 #include <stdatomic.h>
 #include "farid.h"
+#include "observations.h"
 #include "pages.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -65,6 +66,7 @@ static esp_err_t status(httpd_req_t *req)
     int64_t now = report.now;
     char body[1536], epoch[32] = "null", dispersion[32] = "null";
     const mapping_t *pps = &report.clocks[PPS_SLOT], *serial = &report.clocks[serial_slot(&report)];
+    mapping_t adjusted = serving_clock(&report, serial_slot(&report));
     snprintf(dispersion, sizeof dispersion, "%" PRId64, dispersion_us(&m, now));
     if (m.source)
         snprintf(epoch, sizeof epoch, "%" PRId64, utc_at(m, now));
@@ -91,8 +93,8 @@ static esp_err_t status(httpd_req_t *req)
                    : m.stratum                            ? m.stratum
                                                           : 1),
         epoch, m.source ? now - m.tick : INT64_C(-1), m.ppb, m.uncertainty, pps->pairs,
-        serial->baud, serial->wire, pps->calibrated ? "true" : "false",
-        serial->wire + serial->latency + settings.calibration, m.revision, m.raw, m.step,
+        serial->baud, serial->wire, adjusted.calibrated ? "true" : "false",
+        serial->wire + adjusted.applied_ns / 1000 + settings.calibration, m.revision, m.raw, m.step,
         m.step_tick, m.tick, serial->nmea_sigma, pps->pps_sigma, ntp_precision, dispersion,
         m.phase_sigma, m.rate_sigma_ppb, pps->pps_tick ? now - pps->pps_tick : INT64_C(-1),
         serial->baseline_us, pps->walk);
@@ -291,6 +293,7 @@ void network_start(void)
                         : ESP_ERR_NO_MEM);
     httpd_handle_t http;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.max_uri_handlers = 12;
     config.stack_size = 12288;
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
@@ -298,6 +301,7 @@ void network_start(void)
     ESP_ERROR_CHECK(httpd_start(&http, &config));
     httpd_uri_t uri = {.uri = "/time_stat.json", .method = HTTP_GET, .handler = status};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
+    observations_register(http);
     pages_register(http);
     stream_start();
 }

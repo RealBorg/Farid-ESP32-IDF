@@ -17,7 +17,9 @@ typedef struct {
     int64_t valid_until;
     // Signed correction applied at the last observation, independent of epoch.
     int64_t phase_correction_ns, rx_minus_tx_ns;
-    bool pps_comparison;
+    bool pps_comparison, pps_sender;
+    int64_t observation_ns, event_ns; // raw UTC and local midpoint or matched edge
+    int32_t applied_ns;
     int32_t frequency_adjustment_ppb;
     int16_t fraction_ns;
     double phase_var, phase_rate_cov, rate_var, fit_ppb;
@@ -62,7 +64,6 @@ typedef struct {
     unsigned consecutive;
     double initial_ppm, walk, alignment_variance;
     series_t latency;
-    int serial_delay;
     double delay;
     int64_t edge, previous, signal, paired, paired_epoch, cal_tick;
     int64_t date, date_tick, gga_tick, gga_edge, processed_tick, processed_epoch;

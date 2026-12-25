@@ -14,6 +14,9 @@ assert live["comparisons_ns"] == dict(lora_minus_ntp=1001,
     nmea_minus_pps=-30000, lora_minus_pps=2002, ntp_minus_pps=1001,
     lora_minus_nmea=32002,ntp_minus_nmea=31001)
 assert set(live["clocks"]) == {"NMEA_RTC","NMEA_SAT","NMEA_2D","NMEA_3D","NMEA_PPS","ntp","lora"}
+assert live["clocks"]["NMEA_SAT"]["learned_offset_ns"] == 30000
+assert live["clocks"]["NMEA_SAT"]["applied_offset_ns"] == 30000
+assert live["clocks"]["NMEA_SAT"]["corrected_minus_selected_ns"] == 0
 assert live["selection_tick_us"] == 2000000
 assert len(live["lora_peers"]) == 8
 assert live["lora_peers"]["192.168.1.102"] == live["clocks"]["lora"]

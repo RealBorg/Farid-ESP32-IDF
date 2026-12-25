@@ -24,7 +24,8 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
     if (!m->source)
         return snprintf(buf, cap, "null");
     int64_t now = bank->now;
-    uint64_t distance = root_distance_us(m, now);
+    mapping_t candidate = serving_clock(bank, i);
+    uint64_t distance = root_distance_us(&candidate, now);
     bool live = distance != UINT64_MAX;
     char peer[16] = "", delta[32], pps_delta[32], raw[32] = "null", score[32] = "null";
     if (m->upstream)
@@ -34,6 +35,12 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
     if (live)
         snprintf(score, sizeof score, "%" PRIu64, distance);
     mapping_t served = serving_clock(bank, bank->selected);
+
+    const learner_t *l = bank->offsets + i;
+    char learned[24] = "null", residual[32];
+    if (l->value.valid && l->value.peer == m->upstream)
+        snprintf(learned, sizeof learned, "%" PRId32, l->value.ns);
+    difference(residual, &candidate, &served, now);
     difference(delta, m, &served, now);
     // Include a coasting serial estimate so a quality transition can be inspected.
     if (m->source >= COARSE && m->source < PPS && served.source)
@@ -50,19 +57,22 @@ static int describe(char *buf, size_t cap, const clock_bank_t *bank, unsigned i)
         "\"frequency_ppb\":%" PRId32 ",\"frequency_adjustment_ppb\":%" PRId32 ","
         "\"fit_ppb\":%.6f,\"fit_sigma_ppb\":%.6g,"
         "\"phase_sigma_ns\":%.0f,\"frequency_sigma_ppb\":%" PRIu32 ","
-        "\"dispersion_us\":%" PRId64 ",\"root_distance_us\":%s,\"rx_minus_tx_ns\":%s}",
+        "\"dispersion_us\":%" PRId64 ",\"root_distance_us\":%s,\"rx_minus_tx_ns\":%s,"
+        "\"learned_offset_ns\":%s,\"applied_offset_ns\":%" PRId32 ",\"calibration_samples\":%u,"
+        "\"corrected_minus_selected_ns\":%s,\"calibration_floor_us\":%" PRIu32 "}",
         clock_kind(m), peer, i == bank->selected ? "true" : "false",
         live ? "true" : "false", (unsigned)(live ? (m->stratum ? m->stratum : 1) : 16), m->samples,
         now - m->tick, m->baseline_us, m->step, (int64_t)(ns / NTP_NS), (int64_t)(ns % NTP_NS), ns / 1000 - now, delta, pps_delta,
         m->phase_correction_ns, m->ppb, m->frequency_adjustment_ppb, m->fit_ppb,
         1000 * sqrt(m->rate_var), 1000 * predicted_sigma_us(m, now), m->rate_sigma_ppb,
-        dispersion_us(m, now), score, raw);
+        dispersion_us(&candidate, now), score, raw, learned, candidate.applied_ns, l->count,
+        residual, l->value.floor_us);
 }
 
 static bool send_clock(const clock_bank_t *bank, unsigned i, const char *key, bool comma,
                        report_sink_t send, void *ctx)
 {
-    char buf[1024];
+    char buf[1280];
     int start = snprintf(buf, sizeof buf, "%s\"%s\":", comma ? "," : "", key);
     if (start < 0 || (size_t)start >= sizeof buf)
         return false;
