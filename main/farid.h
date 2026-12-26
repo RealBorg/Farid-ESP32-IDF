@@ -30,6 +30,7 @@ enum link_mode network_mode(void);
 enum link_mode network_policy(void);
 bool network_select(enum link_mode mode);
 bool send_beacon(void);
+bool send_ntp_beacon(void);
 void receiver_pause(bool pause);
 void radio_pause(bool pause);
 void device_sleep(bool shutdown);

@@ -470,8 +470,8 @@ sets the two intervals as described above.
 
 Connect an antenna before sending. Verify local frequency, power and airtime
 limits for the selected profile. The FEM power model is an estimate.
-Both the button and periodic beacons use the configured address, network ID
-and power. They broadcast plaintext coordinates with six decimal places and
+The OLED action, web **Send text beacon** button and periodic text beacons
+use the configured address, network ID and power. They broadcast plaintext coordinates with six decimal places and
 UTC microseconds, e.g. `§2026-12-22T00:39:06.123456Z 12.500000N 45.250000E`.
 The UTF-8 payload uses the existing address/network header and CRLF terminator.
 Attempts without a recent fix and dated clock, or during transmission, are skipped.
@@ -481,7 +481,10 @@ Set `lora.tx` explicitly when upgrading a broadcaster. Enabling it lets
 anyone on the LAN submit plaintext messages via `/lora_send`. Check the
 beacon interval too. With both flags zero the radio is held in reset.
 RX-only and TX-only operation are supported. Reboot after uploading.
-The form starts with the JSON values and retains its previous per-send overrides.
+The form starts with the JSON values and retains its per-send overrides for
+ordinary messages. **Send text beacon** and **Send ntp beacon** do not
+require a message or changes to the form fields: both use the configured
+radio settings. A successful response means queued, not transmitted.
 
 ## NTP clients and broadcasts
 
@@ -491,7 +494,7 @@ to work. All three are disabled when omitted.
 | Key | Meaning |
 | --- | --- |
 | `net.ntp_server` | IPv4 address or hostname, empty disables UDP polling |
-| `lora.ntp_broadcast` | UTC interval in seconds, 1–3600, zero disables transmission |
+| `lora.ntp_broadcast` | UTC interval in seconds, 1–3600, zero disables periodic transmission |
 | `lora.ntp_listen` | 1 to accept interleaved broadcasts on this network ID, 0 to ignore |
 
 For an initial pair, set `lora.tx` to 1 and `lora.ntp_broadcast` to 16 on .106 and
@@ -508,6 +511,12 @@ or IP reference. LoRa-derived time is never rebroadcast on LoRa. The last
 address octet modulo four selects the quarter of the UTC interval. With
 16 seconds, .104 through .107 start at seconds 0, 4, 8 and 12 modulo 16.
 Identical slots can collide. No IP or UDP stack runs on the radio link.
+The **Send ntp beacon** button requests one binary NTP frame immediately
+through the same radio task, without waiting for or changing a scheduled
+slot. It requires TX enabled, a valid local IP and a live non-LoRa clock.
+If periodic broadcasts are disabled, the one-shot frame advertises a
+16-second interval. Two matching frames are still needed for a receiver's
+first timing sample.
 
 Each binary frame contains the network ID, byte 123, four source IPv4 bytes,
 four broadcast bytes (255.255.255.255) and a 48-byte NTPv4 mode 5 packet.

@@ -201,10 +201,26 @@ _Static_assert(sizeof paths / sizeof paths[0] == GNSS + 1, "route count");
 static char token[33];
 static esp_err_t send_message(httpd_req_t *req)
 {
-    char body[250], key[33], address[6], network[4], power[3];
-    if (!req->content_len || req->content_len >= sizeof body ||
+    char key[33], action[16] = "message";
+    if (!settings.lora_tx ||
         httpd_req_get_hdr_value_str(req, "X-Farid-Token", key, sizeof key) != ESP_OK ||
         strcmp(key, token) ||
+        (httpd_req_get_hdr_value_len(req, "X-Farid-Action") &&
+         httpd_req_get_hdr_value_str(req, "X-Farid-Action", action, sizeof action) != ESP_OK))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
+    bool text_beacon = !strcmp(action, "text-beacon"), ntp_beacon = !strcmp(action, "ntp-beacon");
+    if (text_beacon || ntp_beacon) {
+        if (req->content_len)
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid beacon request");
+        bool ok = text_beacon ? send_beacon() : send_ntp_beacon();
+        if (!ok)
+            httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, text_beacon
+            ? (ok ? "Text beacon queued" : "No fresh fix/time or radio busy")
+            : (ok ? "NTP beacon queued" : "No valid IP/clock, interval too short or radio busy"));
+    }
+    char body[250], address[6], network[4], power[3];
+    if (strcmp(action, "message") || !req->content_len || req->content_len >= sizeof body ||
         httpd_req_get_hdr_value_str(req, "X-Address", address, sizeof address) != ESP_OK ||
         httpd_req_get_hdr_value_str(req, "X-Network", network, sizeof network) != ESP_OK ||
         httpd_req_get_hdr_value_str(req, "X-Power", power, sizeof power) != ESP_OK || !power[0] ||
@@ -353,16 +369,24 @@ static esp_err_t get(httpd_req_t *req)
                  "<label>TX power (dBm) <input type=number min=4 max=%d value=%d id=p "
                  "required></label> <output id=w></output><br>"
                  "Message<input id=m required maxlength=249 pattern='[ "
-                 "-~]+'><button>Send</button></fieldset></form><output id=result></output>",
+                 "-~]+'><button type=submit>Send</button>",
                  settings.lora_addr, settings.lora_netid, MAX_TX_DBM, settings.lora_pwr);
         CHUNK(line);
+        CHUNK("<p>Beacons use configured radio settings.</p>"
+              "<button type=button id=tb>Send text beacon</button>"
+              "<button type=button id=nb>Send ntp beacon</button>"
+              "</fieldset></form><output id=result></output>");
         if (settings.lora_tx) {
             CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "
-                  "nominal';p.oninput();f.onsubmit=async "
-                  "e=>{e.preventDefault();result.textContent=await(await "
-                  "fetch('/lora_send',{method:'POST',headers:{'X-Farid-Token':'");
+                  "nominal';p.oninput();async function send(action,headers={},body=''){"
+                  "try{result.textContent=await(await fetch('/lora_send',{method:'POST',"
+                  "headers:{'X-Farid-Token':'");
             CHUNK(token);
-            CHUNK("','X-Address':a.value,'X-Network':n.value,'X-Power':p.value},body:m.value})).text()}"
+            CHUNK("','X-Farid-Action':action,...headers},body})).text()}"
+                  "catch{result.textContent='Connection lost'}}"
+                  "f.onsubmit=e=>{e.preventDefault();send('message',"
+                  "{'X-Address':a.value,'X-Network':n.value,'X-Power':p.value},m.value)};"
+                  "tb.onclick=()=>send('text-beacon');nb.onclick=()=>send('ntp-beacon');"
                   "</script>");
         }
     } else {

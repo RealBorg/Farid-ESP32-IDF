@@ -26,6 +26,19 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Imain -D_POSIX_C_SOURCE=200809L
 "$tmp/actions" "$tmp/nav_track.csv"
 if [ -n "${IDF_PATH:-}" ]; then
     json="$IDF_PATH/components/json/cJSON"
+    # Host-only declarations in radio_host.c stand in for the ESP hardware.
+    mkdir -p "$tmp/mock/driver" "$tmp/mock/freertos"
+    touch "$tmp/mock/driver/gpio.h" "$tmp/mock/driver/spi_master.h" \
+      "$tmp/mock/freertos/FreeRTOS.h" "$tmp/mock/freertos/queue.h" \
+      "$tmp/mock/esp_timer.h" "$tmp/mock/esp_netif.h" "$tmp/mock/esp_http_server.h"
+    for profile in v4 v3; do
+        flags=""
+        if [ "$profile" = v3 ]; then flags="-DCONFIG_FARID_V3"; fi
+        cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L \
+          $flags -I"$tmp/mock" -Imain -Icomponents/timing/include -I"$json" \
+          tests/radio_host.c components/timing/*.c "$json/cJSON.c" -lm -o "$tmp/radio"
+        "$tmp/radio"
+    done
     cc -std=c11 -O2 -Wall -Wextra -Werror -Imain -I"$json" \
       -D_POSIX_C_SOURCE=200809L tests/screen.c main/screen.c main/astro.c "$json/cJSON.c" -lm -o "$tmp/screen"
     "$tmp/screen"

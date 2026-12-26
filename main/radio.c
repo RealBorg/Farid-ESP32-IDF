@@ -15,6 +15,7 @@
 typedef struct {
     uint8_t size, bytes[255];
     int dbm;
+    bool ntp_request;
 } packet_t;
 static QueueHandle_t outbox;
 static spi_device_handle_t spi;
@@ -99,12 +100,22 @@ static void resolve_rx_edges(void)
     }
 }
 
-static bool scheduled(packet_t *p)
+// A manual request is independent of the periodic scheduler. When the
+// latter is disabled, advertise the normal 16-second pairing interval.
+static unsigned time_interval(bool manual)
 {
-    unsigned seconds = settings.ntp_broadcast;
-    if (!settings.lora_tx || !seconds)
-        return false;
-    int64_t now = esp_timer_get_time();
+    return settings.ntp_broadcast ? settings.ntp_broadcast : manual ? 16 : 0;
+}
+
+static bool time_reference(mapping_t m, int64_t now, uint32_t ip)
+{
+    return ip && ip != UINT32_MAX && m.source != RADIO_TIME &&
+           strcmp(ntp_reference(&m, now), "LCL");
+}
+
+static bool time_packet(packet_t *p, bool manual)
+{
+    // Resolve the previous TxDone even if only manual broadcasts are enabled.
     if (previous_edge) {
         int64_t precise = pps_event_ns(previous_edge);
         if (precise) {
@@ -113,9 +124,13 @@ static bool scheduled(packet_t *p)
             previous_edge = 0;
         }
     }
+    unsigned seconds = time_interval(manual);
+    if (!settings.lora_tx || !seconds)
+        return false;
+    int64_t now = esp_timer_get_time();
     mapping_t m = snapshot();
     uint32_t ip = local_address();
-    if (!ip || m.source == RADIO_TIME || !strcmp(ntp_reference(&m, now), "LCL")) {
+    if (!time_reference(m, now, ip)) {
         previous_tx = previous_edge = next_slot = 0;
         return false;
     }
@@ -123,15 +138,17 @@ static bool scheduled(packet_t *p)
     int64_t interval = seconds * SECOND;
     if (air + 100000 >= interval)
         return false;
-    // Spread four consecutive IPv4 hosts evenly across the UTC interval.
-    uint8_t octets[4];
-    memcpy(octets, &ip, 4);
-    int64_t phase = (octets[3] % 4) * interval / 4;
     int64_t utc = utc_at(m, now);
-    int64_t slot = (utc - phase) / interval * interval + phase;
-    if (slot == next_slot || utc - slot > 100000)
-        return false;
-    next_slot = slot;
+    if (!manual) {
+        // Spread four consecutive IPv4 hosts evenly across the UTC interval.
+        uint8_t octets[4];
+        memcpy(octets, &ip, 4);
+        int64_t phase = (octets[3] % 4) * interval / 4;
+        int64_t slot = (utc - phase) / interval * interval + phase;
+        if (slot == next_slot || utc - slot > 100000)
+            return false;
+        next_slot = slot;
+    }
     if (!same_reference(m) || previous_ip != ip)
         previous_tx = previous_edge = 0;
     previous_revision = m.revision;
@@ -141,8 +158,24 @@ static bool scheduled(packet_t *p)
     previous_ip = ip;
     p->size = RADIO_FRAME;
     p->dbm = settings.lora_pwr;
+    p->ntp_request = false;
     return broadcast_frame(p->bytes, ip, settings.lora_netid, m, now, (utc + air) * 1000,
                            previous_tx, seconds);
+}
+
+// Only the radio task constructs timing frames, immediately before TX.
+// Both periodic and manual requests share the same interleaved TxDone history.
+static bool next_packet(packet_t *p)
+{
+    timing_tx = time_packet(p, false);
+    if (timing_tx)
+        return true;
+    if (!xQueueReceive(outbox, p, 0))
+        return false;
+    if (!p->ntp_request)
+        return true;
+    timing_tx = time_packet(p, true);
+    return timing_tx;
 }
 
 static void complete_time(int64_t edge)
@@ -347,9 +380,7 @@ static void task(void *arg)
         }
         resolve_rx_edges();
         packet_t packet;
-        if (!busy)
-            timing_tx = scheduled(&packet);
-        if (!busy && (timing_tx || xQueueReceive(outbox, &packet, 0))) {
+        if (!busy && next_packet(&packet)) {
             if (!transmit_packet(&packet))
                 break;
             power_dbm = packet.dbm;
@@ -444,6 +475,21 @@ bool send_beacon(void)
         !beacon_text(text, sizeof text, utc_at(m, now), p.lat, p.lon))
         return false;
     return enqueue(text, settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+}
+
+bool send_ntp_beacon(void)
+{
+    if (!settings.lora_tx || paused || !online || transmitting)
+        return false;
+    int64_t now = esp_timer_get_time();
+    if (!time_reference(snapshot(), now, local_address()) ||
+        frame_airtime_us(settings.lora_sf, settings.lora_bw, settings.lora_cr) + 100000 >=
+            time_interval(true) * SECOND)
+        return false;
+    // The full timing frame must not be constructed here: it would carry a
+    // stale estimate of the end of transmission if the radio is busy.
+    packet_t request = {.ntp_request = true};
+    return xQueueSend(outbox, &request, 0) == pdTRUE;
 }
 
 void radio_data(cJSON *o, bool stats)
