@@ -16,6 +16,7 @@ typedef struct {
     uint8_t size, bytes[255];
     int dbm;
     bool ntp_request;
+    uint8_t ntp_net;
 } packet_t;
 static QueueHandle_t outbox;
 static spi_device_handle_t spi;
@@ -32,14 +33,41 @@ static int rssi, snr;
 // The SX1262 drives a single DIO1 line for both completion events. Read
 // IRQ status to classify the latched edge, never timestamp the SPI poll.
 static ntp_peer_t peers[RADIO_PEERS];
-static int64_t previous_tx, previous_edge, next_slot;
-static int32_t previous_applied;
-static uint32_t previous_revision, previous_ip, previous_upstream;
-static source_t previous_source;
-static bool same_reference(mapping_t m)
+typedef struct {
+    int64_t tx, edge;
+    int32_t applied;
+    uint32_t revision, ip, upstream;
+    source_t source;
+} tx_history_t;
+
+// Preserve the normal timing stream when a manual test uses another Net ID.
+// The alternate stream retains history for its most recently selected Net ID.
+static tx_history_t regular_history, alternate_history, *active_history;
+static uint8_t alternate_net;
+static int64_t next_slot;
+
+static tx_history_t *history_for_net(uint8_t net)
 {
-    return m.revision == previous_revision && m.source == previous_source &&
-           m.upstream == previous_upstream && m.applied_ns == previous_applied;
+    if (net == settings.lora_netid)
+        return &regular_history;
+    if (net != alternate_net) {
+        alternate_history = (tx_history_t){0};
+        alternate_net = net;
+    }
+    return &alternate_history;
+}
+
+static void reset_tx_history(void)
+{
+    regular_history = alternate_history = (tx_history_t){0};
+    active_history = NULL;
+    next_slot = 0;
+}
+
+static bool same_reference(const tx_history_t *h, mapping_t m)
+{
+    return m.revision == h->revision && m.source == h->source &&
+           m.upstream == h->upstream && m.applied_ns == h->applied;
 }
 static bool timing_tx;
 static atomic_uint tx_edges, rx_edges, ntp_samples, ntp_sent, missed_edges;
@@ -113,17 +141,23 @@ static bool time_reference(mapping_t m, int64_t now, uint32_t ip)
            strcmp(ntp_reference(&m, now), "LCL");
 }
 
-static bool time_packet(packet_t *p, bool manual)
+static void resolve_tx_edge(tx_history_t *h)
 {
-    // Resolve the previous TxDone even if only manual broadcasts are enabled.
-    if (previous_edge) {
-        int64_t precise = pps_event_ns(previous_edge);
+    if (h->edge) {
+        int64_t precise = pps_event_ns(h->edge);
         if (precise) {
-            previous_tx = precise;
-            record_edge(previous_edge, precise);
-            previous_edge = 0;
+            h->tx = precise;
+            record_edge(h->edge, precise);
+            h->edge = 0;
         }
     }
+}
+
+static bool time_packet(packet_t *p, bool manual)
+{
+    // Resolve both timing streams even when periodic broadcasts are disabled.
+    resolve_tx_edge(&regular_history);
+    resolve_tx_edge(&alternate_history);
     unsigned seconds = time_interval(manual);
     if (!settings.lora_tx || !seconds)
         return false;
@@ -131,7 +165,7 @@ static bool time_packet(packet_t *p, bool manual)
     mapping_t m = snapshot();
     uint32_t ip = local_address();
     if (!time_reference(m, now, ip)) {
-        previous_tx = previous_edge = next_slot = 0;
+        reset_tx_history();
         return false;
     }
     int64_t air = frame_airtime_us(settings.lora_sf, settings.lora_bw, settings.lora_cr);
@@ -149,22 +183,29 @@ static bool time_packet(packet_t *p, bool manual)
             return false;
         next_slot = slot;
     }
-    if (!same_reference(m) || previous_ip != ip)
-        previous_tx = previous_edge = 0;
-    previous_revision = m.revision;
-    previous_applied = m.applied_ns;
-    previous_upstream = m.upstream;
-    previous_source = m.source;
-    previous_ip = ip;
+    uint8_t net = manual ? p->ntp_net : settings.lora_netid;
+    int dbm = manual ? p->dbm : settings.lora_pwr;
+    if (radio_drive(dbm) < -9)
+        return false;
+    tx_history_t *h = history_for_net(net);
+    if (!same_reference(h, m) || h->ip != ip)
+        h->tx = h->edge = 0;
+    h->revision = m.revision;
+    h->applied = m.applied_ns;
+    h->upstream = m.upstream;
+    h->source = m.source;
+    h->ip = ip;
     p->size = RADIO_FRAME;
-    p->dbm = settings.lora_pwr;
+    p->dbm = dbm;
     p->ntp_request = false;
-    return broadcast_frame(p->bytes, ip, settings.lora_netid, m, now, (utc + air) * 1000,
-                           previous_tx, seconds);
+    if (!broadcast_frame(p->bytes, ip, net, m, now, (utc + air) * 1000, h->tx, seconds))
+        return false;
+    active_history = h;
+    return true;
 }
 
 // Only the radio task constructs timing frames, immediately before TX.
-// Both periodic and manual requests share the same interleaved TxDone history.
+// Periodic and manual requests share interleaved TxDone history on the same Net ID.
 static bool next_packet(packet_t *p)
 {
     timing_tx = time_packet(p, false);
@@ -180,15 +221,18 @@ static bool next_packet(packet_t *p)
 
 static void complete_time(int64_t edge)
 {
+    tx_history_t *h = active_history;
+    if (!h)
+        return;
     mapping_t m = snapshot();
-    previous_edge = previous_tx = 0;
-    if (!edge || !same_reference(m))
+    h->edge = h->tx = 0;
+    if (!edge || !same_reference(h, m) || h->ip != local_address())
         return;
     int64_t us = edge / 1000;
-    previous_tx = utc_ns_at(&m, us) + edge % 1000;
+    h->tx = utc_ns_at(&m, us) + edge % 1000;
     if (m.source == PPS)
-        previous_edge = edge;
-    record_edge(edge, previous_tx);
+        h->edge = edge;
+    record_edge(edge, h->tx);
     ntp_sent++;
 }
 
@@ -369,7 +413,7 @@ static void task(void *arg)
             fem(7, 0);
             xQueueReset(outbox);
             memset(peers, 0, sizeof peers);
-            previous_tx = previous_edge = next_slot = 0;
+            reset_tx_history();
             asleep = true;
             while (paused)
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -440,7 +484,8 @@ void radio_pause(bool pause)
 static bool enqueue(const char *text, unsigned addr, unsigned net, int dbm)
 {
     size_t n = strlen(text);
-    if (!settings.lora_tx || paused || !online || radio_drive(dbm) < -9 || !n || n > 249)
+    if (!settings.lora_tx || paused || !online || radio_drive(dbm) < -9 ||
+        addr > 65535 || net > 255 || !n || n > 249)
         return false;
 
     packet_t p = {.dbm = dbm, .size = n + 6, .bytes = {addr >> 8, addr, net, 0x11}};
@@ -463,7 +508,7 @@ bool send_text(const char *text)
     return enqueue(text, settings.lora_addr, settings.lora_netid, settings.lora_pwr);
 }
 
-bool send_beacon(void)
+bool radio_send_beacon(unsigned addr, unsigned net, int dbm)
 {
     position_t p;
     char text[80];
@@ -474,12 +519,18 @@ bool send_beacon(void)
     if (!m.source || now < m.tick || dispersion_us(&m, now) > SECOND ||
         !beacon_text(text, sizeof text, utc_at(m, now), p.lat, p.lon))
         return false;
-    return enqueue(text, settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+    return enqueue(text, addr, net, dbm);
 }
 
-bool send_ntp_beacon(void)
+// Menu, USB and periodic beacons continue to use persistent settings.
+bool send_beacon(void)
 {
-    if (!settings.lora_tx || paused || !online || transmitting)
+    return radio_send_beacon(settings.lora_addr, settings.lora_netid, settings.lora_pwr);
+}
+
+bool send_ntp_beacon(unsigned net, int dbm)
+{
+    if (!settings.lora_tx || paused || !online || transmitting || net > 255 || radio_drive(dbm) < -9)
         return false;
     int64_t now = esp_timer_get_time();
     if (!time_reference(snapshot(), now, local_address()) ||
@@ -488,7 +539,7 @@ bool send_ntp_beacon(void)
         return false;
     // The full timing frame must not be constructed here: it would carry a
     // stale estimate of the end of transmission if the radio is busy.
-    packet_t request = {.ntp_request = true};
+    packet_t request = {.ntp_request = true, .ntp_net = net, .dbm = dbm};
     return xQueueSend(outbox, &request, 0) == pdTRUE;
 }
 

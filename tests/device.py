@@ -26,6 +26,7 @@ for page in ["", *pages, "lora_send"]:
     if page == "lora_send":
         assert b"<button type=button id=tb>Send text beacon</button>" in html
         assert b"<button type=button id=nb>Send ntp beacon</button>" in html
+        assert b"Both beacons use Net ID and TX power above." in html
 for page in pages:
     screen = fetch(page + "?screen")
     assert screen.count(b"\n") in (2, 8), page

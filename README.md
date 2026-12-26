@@ -470,8 +470,9 @@ sets the two intervals as described above.
 
 Connect an antenna before sending. Verify local frequency, power and airtime
 limits for the selected profile. The FEM power model is an estimate.
-The OLED action, web **Send text beacon** button and periodic text beacons
-use the configured address, network ID and power. They broadcast plaintext coordinates with six decimal places and
+The OLED action, USB and periodic text beacons use the configured address,
+network ID and power. The web **Send text beacon** button uses the form's
+Address, Net ID and TX power. They broadcast plaintext coordinates with six decimal places and
 UTC microseconds, e.g. `§2026-12-22T00:39:06.123456Z 12.500000N 45.250000E`.
 The UTF-8 payload uses the existing address/network header and CRLF terminator.
 Attempts without a recent fix and dated clock, or during transmission, are skipped.
@@ -482,9 +483,11 @@ anyone on the LAN submit plaintext messages via `/lora_send`. Check the
 beacon interval too. With both flags zero the radio is held in reset.
 RX-only and TX-only operation are supported. Reboot after uploading.
 The form starts with the JSON values and retains its per-send overrides for
-ordinary messages. **Send text beacon** and **Send ntp beacon** do not
-require a message or changes to the form fields: both use the configured
-radio settings. A successful response means queued, not transmitted.
+ordinary messages and manual beacons. **Send text beacon** uses Address,
+Net ID and TX power from the page; **Send ntp beacon** uses Net ID and TX
+power, but its source address is the device IPv4 address. Neither requires
+a message. The overrides do not change configuration or scheduled beacons.
+A successful response means queued, not transmitted.
 
 ## NTP clients and broadcasts
 
@@ -516,7 +519,9 @@ through the same radio task, without waiting for or changing a scheduled
 slot. It requires TX enabled, a valid local IP and a live non-LoRa clock.
 If periodic broadcasts are disabled, the one-shot frame advertises a
 16-second interval. Two matching frames are still needed for a receiver's
-first timing sample.
+first timing sample. Manual NTP broadcasts on the most recently selected
+alternate Net ID retain separate TxDone history from the configured Net ID,
+so tests on another network do not break the configured timing stream.
 
 Each binary frame contains the network ID, byte 123, four source IPv4 bytes,
 four broadcast bytes (255.255.255.255) and a 48-byte NTPv4 mode 5 packet.

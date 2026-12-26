@@ -209,24 +209,29 @@ static esp_err_t send_message(httpd_req_t *req)
          httpd_req_get_hdr_value_str(req, "X-Farid-Action", action, sizeof action) != ESP_OK))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
     bool text_beacon = !strcmp(action, "text-beacon"), ntp_beacon = !strcmp(action, "ntp-beacon");
+    char body[250], address[6] = "0", network[4], power[3];
+    if ((!text_beacon && !ntp_beacon && strcmp(action, "message")) ||
+        httpd_req_get_hdr_value_str(req, "X-Network", network, sizeof network) != ESP_OK ||
+        httpd_req_get_hdr_value_str(req, "X-Power", power, sizeof power) != ESP_OK ||
+        !network[0] || network[strspn(network, "0123456789")] || atoi(network) > 255 ||
+        !power[0] || power[strspn(power, "0123456789")] || radio_drive(atoi(power)) < -9 ||
+        (!ntp_beacon &&
+         (httpd_req_get_hdr_value_str(req, "X-Address", address, sizeof address) != ESP_OK ||
+          !address[0] || address[strspn(address, "0123456789")] || atoi(address) > 65535)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
+    unsigned addr = atoi(address), net = atoi(network);
+    int dbm = atoi(power);
     if (text_beacon || ntp_beacon) {
         if (req->content_len)
             return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid beacon request");
-        bool ok = text_beacon ? send_beacon() : send_ntp_beacon();
+        bool ok = text_beacon ? radio_send_beacon(addr, net, dbm) : send_ntp_beacon(net, dbm);
         if (!ok)
             httpd_resp_set_status(req, "409 Conflict");
         return httpd_resp_sendstr(req, text_beacon
             ? (ok ? "Text beacon queued" : "No fresh fix/time or radio busy")
             : (ok ? "NTP beacon queued" : "No valid IP/clock, interval too short or radio busy"));
     }
-    char body[250], address[6], network[4], power[3];
-    if (strcmp(action, "message") || !req->content_len || req->content_len >= sizeof body ||
-        httpd_req_get_hdr_value_str(req, "X-Address", address, sizeof address) != ESP_OK ||
-        httpd_req_get_hdr_value_str(req, "X-Network", network, sizeof network) != ESP_OK ||
-        httpd_req_get_hdr_value_str(req, "X-Power", power, sizeof power) != ESP_OK || !power[0] ||
-        power[strspn(power, "0123456789")] || radio_drive(atoi(power)) < -9 || !address[0] ||
-        !network[0] || address[strspn(address, "0123456789")] ||
-        network[strspn(network, "0123456789")] || atoi(address) > 65535 || atoi(network) > 255)
+    if (!req->content_len || req->content_len >= sizeof body)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
     size_t n = 0;
     while (n < req->content_len) {
@@ -236,7 +241,7 @@ static esp_err_t send_message(httpd_req_t *req)
         n += got;
     }
     body[n] = 0;
-    bool ok = strlen(body) == n && radio_send(body, atoi(address), atoi(network), atoi(power));
+    bool ok = strlen(body) == n && radio_send(body, addr, net, dbm);
     if (!ok)
         httpd_resp_set_status(req, "409 Conflict");
     return httpd_resp_sendstr(req, ok ? "Queued" : "Unavailable, busy or invalid message");
@@ -372,20 +377,23 @@ static esp_err_t get(httpd_req_t *req)
                  "-~]+'><button type=submit>Send</button>",
                  settings.lora_addr, settings.lora_netid, MAX_TX_DBM, settings.lora_pwr);
         CHUNK(line);
-        CHUNK("<p>Beacons use configured radio settings.</p>"
+        CHUNK("<p>Both beacons use Net ID and TX power above. "
+              "NTP uses the device IPv4 address instead of Address.</p>"
               "<button type=button id=tb>Send text beacon</button>"
               "<button type=button id=nb>Send ntp beacon</button>"
               "</fieldset></form><output id=result></output>");
         if (settings.lora_tx) {
             CHUNK("<script>p.oninput=()=>w.textContent=(10**(p.value/10)).toFixed(1)+' mW "
-                  "nominal';p.oninput();async function send(action,headers={},body=''){"
-                  "try{result.textContent=await(await fetch('/lora_send',{method:'POST',"
-                  "headers:{'X-Farid-Token':'");
+                  "nominal';p.oninput();async function send(action,body=''){"
+                  "const ntp=action==='ntp-beacon';"
+                  "if((!ntp&&!a.reportValidity())||!n.reportValidity()||!p.reportValidity())return;"
+                  "const headers={'X-Farid-Token':'");
             CHUNK(token);
-            CHUNK("','X-Farid-Action':action,...headers},body})).text()}"
+            CHUNK("','X-Farid-Action':action,'X-Network':n.value,'X-Power':p.value};"
+                  "if(!ntp)headers['X-Address']=a.value;"
+                  "try{result.textContent=await(await fetch('/lora_send',{method:'POST',headers,body})).text()}"
                   "catch{result.textContent='Connection lost'}}"
-                  "f.onsubmit=e=>{e.preventDefault();send('message',"
-                  "{'X-Address':a.value,'X-Network':n.value,'X-Power':p.value},m.value)};"
+                  "f.onsubmit=e=>{e.preventDefault();send('message',m.value)};"
                   "tb.onclick=()=>send('text-beacon');nb.onclick=()=>send('ntp-beacon');"
                   "</script>");
         }

@@ -86,6 +86,11 @@ bool current_position(position_t *p)
     return BOARD_GNSS;
 }
 
+static bool request_ntp(void)
+{
+    return send_ntp_beacon(settings.lora_netid, settings.lora_pwr);
+}
+
 int main(void)
 {
     settings = (settings_t){.lora_tx = 1, .lora_sf = 7, .lora_bw = 0, .lora_cr = 1,
@@ -99,63 +104,95 @@ int main(void)
     int64_t air = frame_airtime_us(7, 0, 1);
     // Disabled periodic broadcasts must not stop explicitly requested ones.
     assert(!next_packet(&packet));
-    assert(send_ntp_beacon() && !send_ntp_beacon());
+    assert(send_ntp_beacon(9, 4) && !request_ntp());
     // The packet timestamp is calculated at dispatch, not at request time.
     tick += 250000;
     assert(next_packet(&packet) && timing_tx && packet.size == RADIO_FRAME);
-    assert(packet.dbm == 14 && packet.bytes[0] == 9 && packet.bytes[1] == 123);
+    assert(packet.dbm == 4 && packet.bytes[0] == 9 && packet.bytes[1] == 123);
     assert(packet.bytes[12] == 4 && !next_slot);
     int64_t end = (utc_at(mock_clock, tick) + air) * 1000;
     assert(llabs(ntp_read_ns(packet.bytes + 50) - end) <= 1);
     assert(!ntp_read_ns(packet.bytes + 34));
     complete_time((tick + air) * 1000);
-    assert(previous_tx == end && ntp_sent == 1);
+    assert(regular_history.tx == end && ntp_sent == 1);
     // Refine TxDone at the next PPS even when the automatic scheduler is off.
     refined_utc = end + 123;
-    assert(!next_packet(&packet) && previous_tx == refined_utc && !previous_edge);
+    assert(!next_packet(&packet) && regular_history.tx == refined_utc && !regular_history.edge);
+    int64_t first_refined = refined_utc;
+    refined_utc = 0;
     tick += SECOND;
-    assert(send_ntp_beacon() && next_packet(&packet) && timing_tx);
-    assert(llabs(ntp_read_ns(packet.bytes + 34) - refined_utc) <= 1);
+    assert(request_ntp() && next_packet(&packet) && timing_tx);
+    assert(llabs(ntp_read_ns(packet.bytes + 34) - first_refined) <= 1);
+    assert(packet.dbm == 14 && !next_slot);
+    complete_time((tick + air) * 1000);
+
+    // Alternate manual network IDs must never carry another network's TxDone.
+    // The configured-network stream survives the alternate tests unchanged.
+    int64_t regular_end = regular_history.tx;
+    tick += 200000;
+    assert(send_ntp_beacon(10, MAX_TX_DBM) && next_packet(&packet) && timing_tx);
+    assert(packet.bytes[0] == 10 && packet.dbm == MAX_TX_DBM);
+    assert(!ntp_read_ns(packet.bytes + 34) && regular_history.tx == regular_end);
+    assert(!memcmp(packet.bytes + 2, &ip, 4));
+    complete_time((tick + air) * 1000);
+    int64_t alternate_end = alternate_history.tx;
+    tick += 200000;
+    assert(send_ntp_beacon(10, 4) && next_packet(&packet) && timing_tx);
+    assert(packet.bytes[0] == 10 && packet.dbm == 4);
+    assert(llabs(ntp_read_ns(packet.bytes + 34) - alternate_end) <= 1);
+    complete_time((tick + air) * 1000);
+    tick += 100000;
+    assert(send_ntp_beacon(11, 14) && next_packet(&packet) && timing_tx);
+    assert(packet.bytes[0] == 11 && !ntp_read_ns(packet.bytes + 34));
+    complete_time((tick + air) * 1000);
+    assert(request_ntp() && next_packet(&packet) && timing_tx);
+    assert(packet.bytes[0] == 9 && packet.dbm == 14);
+    assert(llabs(ntp_read_ns(packet.bytes + 34) - regular_end) <= 1);
     assert(!next_slot);
+    complete_time((tick + air) * 1000);
 
     // A one-shot outside the periodic slot must not consume or move the slot.
     settings.ntp_broadcast = 16;
-    assert(send_ntp_beacon() && next_packet(&packet) && timing_tx && !next_slot);
+    assert(request_ntp() && next_packet(&packet) && timing_tx && !next_slot);
     mock_clock.tick = tick;
     mock_clock.utc = 1800000016LL * SECOND;
     assert(next_packet(&packet) && timing_tx && next_slot == mock_clock.utc);
+    assert(packet.bytes[0] == settings.lora_netid && packet.dbm == settings.lora_pwr);
     assert(!next_packet(&packet));
 
     // TX permission, readiness, IP and loop prevention still apply.
+    assert(!send_ntp_beacon(256, 14));
+    assert(!send_ntp_beacon(9, MAX_TX_DBM + 1));
+    assert(!send_ntp_beacon(9, 3));
     settings.lora_tx = 0;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     settings.lora_tx = 1;
     transmitting = true;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     transmitting = false;
     paused = true;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     paused = false;
     online = false;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     online = true;
     uint32_t saved_ip = ip;
     ip = 0;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     ip = saved_ip;
     mock_clock.source = RADIO_TIME;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     mock_clock.source = PPS;
     mock_clock.holdover = true;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     mock_clock.holdover = false;
     settings.ntp_broadcast = 1;
     settings.lora_sf = 12;
-    assert(!send_ntp_beacon());
+    assert(!request_ntp());
     settings.ntp_broadcast = 0;
     settings.lora_sf = 7;
     // A queued request is revalidated by the radio owner before sending.
-    assert(send_ntp_beacon());
+    assert(request_ntp());
     mock_clock.holdover = true;
     assert(!next_packet(&packet) && !queued);
     mock_clock.holdover = false;
@@ -163,12 +200,20 @@ int main(void)
     mock_clock.source = IP_TIME;
     mock_clock.stratum = 3;
     mock_clock.valid_until = tick + SECOND;
-    assert(send_ntp_beacon() && next_packet(&packet) && timing_tx && packet.bytes[11] == 3);
+    assert(request_ntp() && next_packet(&packet) && timing_tx && packet.bytes[11] == 3);
     mock_clock.source = PPS;
     // Text beacons remain regular framed messages, not NTP packets.
     if (BOARD_GNSS) {
         assert(send_beacon() && next_packet(&packet) && !timing_tx);
-        assert(packet.bytes[1] == 42 && packet.bytes[2] == 9 && packet.bytes[3] == 0x11);
+        assert(packet.bytes[1] == 42 && packet.bytes[2] == 9 && packet.bytes[3] == 0x11 &&
+               packet.dbm == 14);
+        assert(radio_send_beacon(0xabcd, 255, 4) && next_packet(&packet) && !timing_tx);
+        assert(packet.bytes[0] == 0xab && packet.bytes[1] == 0xcd &&
+               packet.bytes[2] == 255 && packet.dbm == 4);
+        assert(!radio_send_beacon(65536, 9, 14));
+        assert(!radio_send_beacon(42, 256, 14));
+        assert(!radio_send_beacon(42, 9, MAX_TX_DBM + 1));
+        assert(!radio_send_beacon(42, 9, 3));
     } else
         assert(!send_beacon());
     puts("FARID manual radio beacon tests passed");
