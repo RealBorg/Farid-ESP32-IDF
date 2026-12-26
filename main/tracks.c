@@ -55,13 +55,14 @@ void tracks_init(void)
     ESP_ERROR_CHECK(memory && file && samples && ring ? ESP_OK : ESP_ERR_NO_MEM);
     ram.data = ring;
     copy = ring + CAPACITY;
-    esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks"};
-    // Only the explicit full-flash operation initializes the filesystem. Never
-    // destroy potentially recoverable data on boot or after an app-only update.
+    // Mount existing tracks without writing a filesystem image during flashing.
+    // LittleFS formats and retries only if the initial mount fails.
+    esp_vfs_littlefs_conf_t cfg = {.base_path = "/tracks", .partition_label = "tracks",
+                                  .format_if_mount_failed = true};
     esp_err_t err = esp_vfs_littlefs_register(&cfg);
     mounted = err == ESP_OK;
     if (!mounted) {
-        ESP_LOGE("tracks", "LittleFS mount failed: %s; full flash initializes tracks (erases data)",
+        ESP_LOGE("tracks", "LittleFS mount/format failed: %s",
                  esp_err_to_name(err));
         note("Tracks RAM only: mount failed (%s)", esp_err_to_name(err));
     }

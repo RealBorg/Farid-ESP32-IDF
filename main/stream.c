@@ -141,9 +141,14 @@ void navigation(int page, cJSON *o, position_t *pos)
 {
     int64_t now = esp_timer_get_time();
     xSemaphoreTake(lock, portMAX_DELAY);
+    *pos = last_fix;
+    // The stable astronomy API has its own fields, independent of NAV status.
+    if (page == SUN || page == MOON) {
+        xSemaphoreGive(lock);
+        return;
+    }
     position_t nav = latest.nav;
     bool live = nav.quality && latest.GNGSA.fix >= 2 && nav.tick && now >= nav.tick && now - nav.tick <= 3 * SECOND;
-    *pos = last_fix;
     int64_t epoch = last_fix_epoch;
     int used = live ? nav.sats : 0, visible = 0, signals = 0;
     double vertical =

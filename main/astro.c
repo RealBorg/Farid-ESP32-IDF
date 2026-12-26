@@ -132,9 +132,22 @@ static double phase_utc(double k, bool full)
         10962.59766 + 29.530588861 * k + t2 * (.00015437 - .00000015 * t + .00000000073 * t2);
     return (days + correction * 1e-5) * 86400 - 69.184; // Approximate TT minus UTC
 }
+static void measurement(cJSON *o, const char *key, double value)
+{
+    if (isfinite(value))
+        cJSON_AddNumberToObject(o, key, value);
+    else
+        cJSON_AddNullToObject(o, key);
+}
+
 static void phases(cJSON *o, double now, daily_t *cache)
 {
     for (int i = 0; i < 2; i++) {
+        cJSON *phase = cJSON_AddObjectToObject(o, i ? "full" : "new");
+        if (!isfinite(now)) {
+            cJSON_AddNullToObject(phase, "time");
+            continue;
+        }
         if (cache->phase[i] <= now || cache->phase[i] > now + 31 * 86400) {
             double fraction = i ? .5 : 0;
             double k = floor((now / 86400. - 10962.59766) / 29.530588861 - fraction) + fraction - 1;
@@ -142,24 +155,33 @@ static void phases(cJSON *o, double now, daily_t *cache)
                 cache->phase[i] = phase_utc(k++, i);
             } while (cache->phase[i] <= now);
         }
-        time_t rounded = (time_t)(cache->phase[i] + 30);
-        struct tm utc;
-        char value[24];
-        gmtime_r(&rounded, &utc);
-        strftime(value, sizeof value, "%Y-%m-%dT%H:%MZ", &utc);
-        cJSON_AddStringToObject(o, i ? "full_utc" : "new_utc", value);
+        cJSON_AddNumberToObject(phase, "time", (time_t)round(cache->phase[i]));
     }
 }
+
+static cJSON *event(cJSON *o, const char *key, double time, double az, double el)
+{
+    cJSON *e = cJSON_AddObjectToObject(o, key);
+    measurement(e, "time", time);
+    measurement(e, "azimuth", az);
+    measurement(e, "elevation", el);
+    return e;
+}
+
 // Each caller (display or HTTP) owns its cache, so no lock spans the ephemeris calculation.
 void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache)
 {
+    bool astro = page == SUN || page == MOON;
+    bool clock = isfinite(unix_s);
+    bool observer = p.quality && isfinite(p.lat) && isfinite(p.lon) && isfinite(p.alt);
+    bool available = clock && observer;
     double lat = p.lat * RAD, lon = p.lon * RAD, h = p.alt / 1000, e2 = .00669437999014;
     double n = A / sqrt(1 - e2 * sin(lat) * sin(lat));
     vector fixed = {(n + h) * cos(lat) * cos(lon), (n + h) * cos(lat) * sin(lon),
                     (n * (1 - e2) + h) * sin(lat)};
     double day = unix_s / 86400 - 10957;
-    double theta = sidereal(day);
-    if (page == ECEF || page == ECI) {
+    if (!astro) {
+        double theta = sidereal(day);
         vector v = page == ECI ? rotate(fixed, theta) : fixed;
         // Rotation of the Earth adds eastward velocity in the inertial frame.
         double east = p.speed * sin(p.course * RAD), north = p.speed * cos(p.course * RAD);
@@ -169,19 +191,21 @@ void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache
         cJSON_AddNumberToObject(o, "x_km", v.x);
         cJSON_AddNumberToObject(o, "y_km", v.y);
         cJSON_AddNumberToObject(o, "z_km", v.z);
-    } else {
-        bool moon = page == MOON;
-        char clock[8];
-        time_t now = (time_t)unix_s;
-        struct tm utc;
-        gmtime_r(&now, &utc);
-        strftime(clock, sizeof clock, "%H:%M", &utc);
-        cJSON_AddStringToObject(o, "now_utc", clock);
+        return;
+    }
+
+    bool moon = page == MOON;
+    measurement(o, "latitude", p.quality ? p.lat : NAN);
+    measurement(o, "longitude", p.quality ? p.lon : NAN);
+    measurement(o, "altitude", p.quality ? p.alt : NAN);
+
+    double az = NAN, el = NAN, distance = NAN;
+    daily_t *d = cache + moon;
+    if (available) {
         horizontal_t a = horizontal(moon, day, fixed, lat, lon);
-        cJSON_AddNumberToObject(o, "azimuth_deg", fmod(360 + atan2(a.east, a.north) / RAD, 360));
-        cJSON_AddNumberToObject(o, "elevation_deg", a.alt / RAD);
-        cJSON_AddNumberToObject(o, "distance_km", a.dist);
-        daily_t *d = cache + moon;
+        az = fmod(360 + atan2(a.east, a.north) / RAD, 360);
+        el = a.alt / RAD;
+        distance = a.dist * 1000; // Orbital calculations use km; the API uses m.
         if (!d->valid || d->day != floor(day) || fabs(d->lat - p.lat) >= .02 ||
             fabs(d->lon - p.lon) >= .02 || fabs(d->alt - p.alt) >= 100) {
             *d = (daily_t){
@@ -195,24 +219,16 @@ void coordinates(int page, cJSON *o, position_t p, double unix_s, daily_t *cache
                     d->el[i] = x.alt / RAD;
                 }
         }
-        if (moon)
-            phases(o, unix_s, d);
-        const char *az[] = {"rise_az", "transit_az", "set_az"};
-        const char *el[] = {"rise_el", "transit_el", "set_el"};
-        const char *names[] = {"rise_utc", "transit_utc", "set_utc"};
-        for (int i = 0; i < 3; i++) {
-            if (d->seconds[i] < 0)
-                cJSON_AddNullToObject(o, names[i]);
-            else {
-                cJSON_AddNumberToObject(o, az[i], d->az[i]);
-                cJSON_AddNumberToObject(o, el[i], d->el[i]);
-                char value[16];
-                int minutes = (d->seconds[i] + 30) / 60;
-                if (minutes >= 1440)
-                    minutes = 1439;
-                snprintf(value, sizeof value, "%02d:%02d", minutes / 60, minutes % 60);
-                cJSON_AddStringToObject(o, names[i], value);
-            }
-        }
     }
+
+    cJSON *current = event(o, "now", clock ? (double)(time_t)unix_s : NAN, az, el);
+    measurement(current, "distance", distance);
+    const char *names[] = {"rise", "transit", "set"};
+    for (int i = 0; i < 3; i++) {
+        bool valid = available && d->seconds[i] >= 0;
+        double time = valid ? (d->day + 10957) * 86400 + d->seconds[i] : NAN;
+        event(o, names[i], time, valid ? d->az[i] : NAN, valid ? d->el[i] : NAN);
+    }
+    if (moon)
+        phases(o, unix_s, d);
 }

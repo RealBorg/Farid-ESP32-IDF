@@ -19,10 +19,10 @@ LittleFS partition. Both profiles use the same JSON format and serial commands.
 
 **Migrating from Meshtastic:** back up your firmware, keys and settings first.
 The first installation replaces the existing firmware and partition layout.
-Old filesystem data can prevent LittleFS from mounting. For a clean migration,
-only after backing up and confirming the correct board, run the optional
-`erase-flash` command below once. It erases the entire selected board.
-Skip it on subsequent updates.
+The firmware mounts the tracks partition at boot and formats it only if
+LittleFS cannot mount it. For a clean migration, only after backing up and
+confirming the correct board, run the optional `erase-flash` command below
+once. It erases the entire selected board. Skip it on subsequent updates.
 
 ```sh
 export FARID_PORT=/dev/ttyUSB0
@@ -72,13 +72,15 @@ The FARID menu controls initial uncertainty and unprovisioned PPS capture.
 The component manager downloads joltwallet/littlefs 1.20.2 on the first build.
 
 For the first upgrade use `idf.py flash` to install the new partition table.
-Subsequent updates can use `app-flash`. A full flash erase is unnecessary.
-On mount failure the firmware allows formatting blank flash or recognized
-legacy NVS pages in the first 48 KiB with the rest erased. Old credentials
-and calibration are discarded. Formatting does not guarantee secure erasure.
-If you used LittleFS at 0x193000, export those files before upgrading.
-The shifted layout cannot mount that volume. Back it up before erasing the
-new tracks partition. RAM tracking still works without a mounted filesystem.
+Subsequent updates can use `flash` or `app-flash`. Neither flashes a
+LittleFS image; a mountable tracks partition is preserved across firmware
+updates. At boot, LittleFS attempts to mount the partition, formats it
+only if mounting fails, and retries the mount. A failed mount can therefore
+destroy existing files, including configuration and calibration; back up
+before changing the partition layout. Formatting is not secure erasure.
+If you used LittleFS at 0x193000, export those files before upgrading:
+the shifted layout cannot mount that volume. If mounting and formatting
+both fail, RAM tracking still works.
 
 **Back up the board first.** Flashing replaces the existing bootloader,
 partition table and application. Copy any MicroPython files, settings and
@@ -86,8 +88,9 @@ tracks you need before flashing. Use a spare board for the initial test.
 
 ```sh
 umask 077
-# Convert an existing private CSV, or copy example.json to config.json and edit it.
-python configure.py config.csv config.json
+cp example.json config.json
+# Edit config.json for this board before uploading.
+./faridctl check config.json
 idf.py -p /dev/ttyACM0 flash
 # Wait for startup. Close any serial monitor with Ctrl+].
 ./faridctl cp config.json :
@@ -106,15 +109,12 @@ mode. Back up existing files before considering any partition erasure.
 
 The firmware uses `config.json` on LittleFS. It no longer reads the former
 `farid_cfg` or `farid_state` partitions. Save pending track points before the
-upgrade. Have your original CSV or credentials ready. Provision each board
-over USB after flashing. Without a valid config the receiver and USB work
+upgrade. Have your config.json or credentials ready. Provision each board
+over USB after flashing if needed. Without a valid config the receiver and USB work
 with defaults and Wi-Fi stays off. Clock persistence is independent.
 
-[configure.py](configure.py) converts the [old CSV format](example.csv)
-offline. It preserves disabled intervals and optional HOME values. The output
-defaults to `config.json` and must be a new file. Use `--check` to validate
-only. Remove obsolete hostname rows first. The new [example.json](example.json)
-enables five-minute automatic beacon attempts and hourly autosave. Set
+Use [example.json](example.json) as the configuration template.
+It enables five-minute automatic beacon attempts and hourly autosave. Set
 `lora.beacon` and `tracking.autosave` to zero to disable them. Connect an
 antenna and check radio settings before enabling transmission.
 
@@ -293,8 +293,9 @@ longitude in large type. ECEF speed is ground speed. ECI speed includes
 Earth rotation, assuming zero vertical velocity. NAV STAT lists satellites
 in view, with positive SNR, and used in the fix, in that order. HDOP and
 VDOP are dimensionless. Missing data appears as two dashes. NAV SKY works without a fix
-and shows ID, azimuth, elevation and signal-to-noise ratio, strongest first.
-An asterisk marks satellites listed in GSA for the corresponding constellation.
+and shows seven satellites per screen, strongest first, with no column header
+(for example, `GL65 A:80 E:55 S:0`). An asterisk after the ID marks
+satellites listed in GSA for the corresponding constellation.
 The sky expires three seconds after the last block.
 
 ### Stable navigation API v1 — GET /nav.json
@@ -358,7 +359,10 @@ highest fix type supplies the DOPs. For example, a partial response looks like
 The snapshot holds 80 satellite IDs and 12 other sentences. GSA and GSV
 are merged directly without using sentence slots. Check `truncated` for overflow.
 
-NAV TRACK displays the six latest waypoints, newest first. The first valid
+NAV TRACK displays the six latest waypoints, newest first, with latitude
+and longitude to six decimal places and altitude where it fits within the
+25-character row. UTC is omitted from the screen, but remains in the JSON
+and CSV. The first valid
 dated fix starts a 1,440-point RAM ring (24 hours at one point per minute).
 Oldest points are overwritten when full. Use SAVE TRACKING or an autosave
 interval comfortably below 24 hours to keep longer tracks. The file is
@@ -374,11 +378,44 @@ both the file and RAM history. Recording resumes on the next dated fix.
 There is no HTTP authentication. Anyone with network access can read or
 delete the track.
 
-Sun/Moon angles and UTC events
-use the last known position and the clock. Rise and set times use the
-upper limb with standard refraction. Angles refer to the geometric centre.
-Moon phase times use Meeus chapter 49 and an approximate TT to UTC offset
-of 69.184 seconds. These are estimates rounded to the nearest minute.
+### Stable astronomy API v1 — GET /astro_sun.json and /astro_moon.json
+
+Both endpoints always return the following JSON structure. The Moon
+endpoint adds `new` and `full`; the Sun endpoint has only the seven common
+top-level keys.
+
+```json
+{
+  "latitude": null,
+  "longitude": null,
+  "altitude": null,
+  "now": {"time": null, "azimuth": null, "elevation": null, "distance": null},
+  "rise": {"time": null, "azimuth": null, "elevation": null},
+  "transit": {"time": null, "azimuth": null, "elevation": null},
+  "set": {"time": null, "azimuth": null, "elevation": null},
+  "new": {"time": null},
+  "full": {"time": null}
+}
+```
+
+| Key | JSON type | Meaning |
+| --- | --- | --- |
+| latitude, longitude | number or null | Decimal degrees, south and west negative |
+| altitude | number or null | Last known observer altitude in metres |
+| time (in every event) | integer or null | Unix UTC seconds (time_t) |
+| azimuth, elevation | number or null | Degrees, azimuth clockwise from true north and elevation above the horizon |
+| distance (in now) | number or null | Topocentric distance to the Sun or Moon in metres |
+
+The observer is the last known position, as with `/nav.json`. Rise, transit
+and set describe the current UTC day. A missing fix, clock or event
+(e.g. during polar night) produces null measurements, not missing keys.
+The current time and next new/full moon times can be available even without
+a position. The new and full moon events are the next occurrences after
+the current time. Rise and set use the upper limb with standard refraction;
+angles refer to the geometric centre. Moon phases use Meeus chapter 49 and
+an approximate TT to UTC offset of 69.184 seconds. Event times are estimates,
+serialized as integer seconds; the display rounds event times to the
+nearest minute and displays distances in kilometres.
 
 Use a trusted LAN. The raw read-only TCP stream accepts two clients. Slow
 readers are disconnected. It does not interpret GPSD commands or allow UART writes.
@@ -718,17 +755,8 @@ any temporary handoff adjustment when no learned value exists.
 
 ### Recording observations
 
-Run the standard-library Python collector on a host with HTTP access.
-
-```sh
-python3 collect.py --db timing.sqlite 192.168.1.104 192.168.1.106
-```
-
-It polls every five seconds by default. Use `--interval` to change this or
-`--once` for one pass. SQLite tables `batches` and `snapshots` retain the
-JSON responses and host receipt times. Collection resumes from the last
-committed cursor per host and handles reboot IDs. Raw events stay in a
-128-entry RAM ring on each board. A slow collector can lose events.
+Raw events stay in a 128-entry RAM ring on each board. A slow polling
+client can lose events.
 
 `GET /observations.json?after=123` returns events after sequence 123.
 Check `boot`, `last` and `dropped` before joining batches. Each event has a
@@ -801,7 +829,6 @@ tracking, delayed callbacks, NTP packet fields and Xleave invalidation.
 Run `LONG_TEST=1 sh tests/run.sh` to simulate 90 days of one-second
 NMEA samples with fixed bias and jitter. The hardware drivers still require a board test.
 
-Run `python tests/configure_test.py` for offline CSV conversion tests.
 Run `python tests/usb_test.py` in an activated ESP-IDF environment on Linux
 with a C compiler and zlib headers to test the client and C handler on a pseudo-terminal.
 

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 static const char *text(cJSON *obj, const char *name)
 {
@@ -30,12 +31,27 @@ static void unavailable(screen_t *v)
     strcpy(v->rows[3], "      NOT AVAILABLE");
 }
 
-static void astro_row(char *line, const char *label, const char *utc, double az, double el)
+static void astro_time(char *out, size_t cap, cJSON *event, const char *format, bool round_minute)
 {
+    double value = number(event, "time");
+    struct tm utc;
+    if (isfinite(value)) {
+        time_t instant = (time_t)value + (round_minute ? 30 : 0);
+        if (gmtime_r(&instant, &utc) && strftime(out, cap, format, &utc))
+            return;
+    }
+    snprintf(out, cap, "--:--");
+}
+
+static void astro_row(char *line, const char *label, cJSON *event, bool round_minute)
+{
+    double az = number(event, "azimuth"), el = number(event, "elevation");
     if (!isfinite(az) || !isfinite(el)) {
         snprintf(line, 26, "%-6s --:--   --   --", label);
         return;
     }
+    char utc[6];
+    astro_time(utc, sizeof utc, event, "%H:%M", round_minute);
     snprintf(line, 30, "%-6.6s %.5s %3d° %3d°", label, utc, (int)lround(az) % 360, (int)lround(el));
 }
 static void dop(char *out, double value)
@@ -77,25 +93,25 @@ static void table(screen_t *v, cJSON *a, bool sky, unsigned cycle)
         unavailable(v);
         return;
     }
-    int first = sky ? 6 * (cycle % ((n + 5) / 6)) : 0;
+    int first = sky ? 7 * (cycle % ((n + 6) / 7)) : 0;
     if (sky && !v->right[0])
         snprintf(v->right, sizeof v->right, "%d in view", n);
-    strcpy(v->rows[0], sky ? "ID          A    E    S" : "UTC    LAT     LON  ALT M");
-    int y = 1;
+    if (!sky)
+        strcpy(v->rows[0], "LAT       LON       ALT M");
+    int y = sky ? 0 : 1;
     for (cJSON *item = cJSON_GetArrayItem(a, first); item && y < 7; item = item->next, y++) {
         if (sky) {
-            snprintf(v->rows[y], 26, "%-8.8s%c%4.0f %4.0f %4.0f", text(item, "id"),
-                     cJSON_IsTrue(cJSON_GetObjectItem(item, "used")) ? '*' : ' ',
+            snprintf(v->rows[y], 26, "%.8s%s A:%.0f E:%.0f S:%.0f", text(item, "id"),
+                     cJSON_IsTrue(cJSON_GetObjectItem(item, "used")) ? "*" : "",
                      number(item, "azimuth"), number(item, "elevation"), number(item, "snr"));
         } else {
-            unsigned minute = (unsigned)(number(item, "utc") / 60) % 1440;
             double lat = number(item, "latitude"), lon = number(item, "longitude"),
                    alt = number(item, "altitude_m");
-            int width = snprintf(v->rows[y], 26, "%02u%02u %+.3f%+.3f %.0f", minute / 60,
-                                 minute % 60, lat, lon, alt);
+            int width = snprintf(v->rows[y], 26, "%.6f %.6f %.0f", lat, lon, alt);
+            // Preserve all six decimals even when a wide coordinate or altitude
+            // would overflow the 25-column OLED. The full record remains in JSON/CSV.
             if (width > 25)
-                snprintf(v->rows[y], 26, "%02u%02u %+.2f%+.2f %.0f", minute / 60, minute % 60, lat,
-                         lon, alt);
+                snprintf(v->rows[y], 26, "%.6f %.6f", lat, lon);
         }
     }
 }
@@ -248,26 +264,26 @@ void layout(screen_t *v, int page, cJSON *o, unsigned cycle)
         return;
     case SUN:
     case MOON: {
-        if (!isfinite(number(o, "azimuth_deg"))) {
+        cJSON *current = cJSON_GetObjectItem(o, "now");
+        if (!isfinite(number(current, "azimuth"))) {
             unavailable(v);
             return;
         }
-        astro_row(v->rows[0], "Now:", text(o, "now_utc"), number(o, "azimuth_deg"),
-                  number(o, "elevation_deg"));
-        astro_row(v->rows[1], "Rise:", text(o, "rise_utc"), number(o, "rise_az"),
-                  number(o, "rise_el"));
-        astro_row(v->rows[2], "Trans:", text(o, "transit_utc"), number(o, "transit_az"),
-                  number(o, "transit_el"));
-        astro_row(v->rows[3], "Set:", text(o, "set_utc"), number(o, "set_az"), number(o, "set_el"));
-        unsigned km = (unsigned)lround(number(o, "distance_km"));
+        astro_row(v->rows[0], "Now:", current, false);
+        astro_row(v->rows[1], "Rise:", cJSON_GetObjectItem(o, "rise"), true);
+        astro_row(v->rows[2], "Trans:", cJSON_GetObjectItem(o, "transit"), true);
+        astro_row(v->rows[3], "Set:", cJSON_GetObjectItem(o, "set"), true);
+        unsigned km = (unsigned)lround(number(current, "distance") / 1000);
         if (km >= 1000000)
             LINE(4, "Distance: %u.%03u.%03u km", km / 1000000, km / 1000 % 1000, km % 1000);
         else
             LINE(4, "Distance: %u.%03u km", km / 1000, km % 1000);
         if (page == MOON) {
-            const char *full = text(o, "full_utc"), *next = text(o, "new_utc");
-            LINE(5, "Full: %.11s", strlen(full) > 5 ? full + 5 : full);
-            LINE(6, "New:  %.11s", strlen(next) > 5 ? next + 5 : next);
+            char full[12], next[12];
+            astro_time(full, sizeof full, cJSON_GetObjectItem(o, "full"), "%m-%dT%H:%M", true);
+            astro_time(next, sizeof next, cJSON_GetObjectItem(o, "new"), "%m-%dT%H:%M", true);
+            LINE(5, "Full: %s", full);
+            LINE(6, "New:  %s", next);
         }
         return;
     }

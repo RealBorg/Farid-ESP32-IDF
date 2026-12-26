@@ -51,11 +51,6 @@ uint32_t local_address(void)
 void station_ip(uint32_t ip)
 {
     station = ip;
-    esp_ip4_addr_t a = {.addr = ip};
-    if (ip)
-        note("IP " IPSTR, IP2STR(&a));
-    else
-        note("Wi-Fi connecting");
 }
 #define NUM(key, value) cJSON_AddNumberToObject(o, key, value)
 #define STR(key, value) cJSON_AddStringToObject(o, key, value)
@@ -176,7 +171,10 @@ cJSON *page_data(int page, daily_t cache[2])
         navigation(page, o, &p);
         if (page == SKY || page == TRACK)
             break;
-
+        if (page == SUN || page == MOON) {
+            coordinates(page, o, p, m.source ? utc_at(m, now) / 1e6 : NAN, cache);
+            break;
+        }
         if (!p.quality)
             break;
         if (page == NAV || page == GNSS) {

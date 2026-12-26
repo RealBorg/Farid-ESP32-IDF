@@ -41,11 +41,29 @@ for page in pages + ["gnss"]:
         assert len(data["version"]) == 20 and data["version"].endswith("Z")
     if page == "sys_log":
         assert len(data["events"]) <= 7
+        assert not any(e.startswith("IP ") or e == "Wi-Fi connecting" for e in data["events"])
     if page == "nav":
         assert set(data) == set(("source latitude longitude altitude velocity course time fix "
                                   "fix_time satellites satellites_received satellites_used "
                                   "hdop pdop vdop").split())
         assert data["source"] == "NMEA" and data["fix"] in ("NONE", "2D", "3D")
+    if page in ("astro_sun", "astro_moon"):
+        moon = page == "astro_moon"
+        keys = {"latitude", "longitude", "altitude", "now", "rise", "transit", "set"}
+        assert set(data) == (keys | {"new", "full"} if moon else keys)
+        for key in ("latitude", "longitude", "altitude"):
+            assert data[key] is None or type(data[key]) in (int, float)
+        for key in ("now", "rise", "transit", "set"):
+            event = data[key]
+            fields = {"time", "azimuth", "elevation"}
+            assert set(event) == (fields | {"distance"} if key == "now" else fields)
+            assert event["time"] is None or type(event["time"]) is int
+            for field in set(event) - {"time"}:
+                assert event[field] is None or type(event[field]) in (int, float)
+        if moon:
+            for key in ("new", "full"):
+                assert set(data[key]) == {"time"}
+                assert data[key]["time"] is None or type(data[key]["time"]) is int
     if page == "nav_track":
         assert 0 <= data["unsaved"] == data["points"] <= 1440
         assert data["mounted"]
