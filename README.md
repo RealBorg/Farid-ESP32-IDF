@@ -138,6 +138,10 @@ the command. Only one program should use the port at a time.
 ./faridctl gnss rate
 ./faridctl gnss version
 ./faridctl gnss pps
+./faridctl gnss nav-dop
+./faridctl gnss nav-clock
+./faridctl gnss tim-tp
+./faridctl gnss cfg-tmode
 ./faridctl reboot
 ./faridctl poweroff
 ```
@@ -678,10 +682,29 @@ receiver, writes settings, changes pulse output or flushes NMEA data.
 | `gnss rate` | CFG-RATE 06 04 | Positioning interval in ms, usually 1000 |
 | `gnss version` | MON-VER 0A 04 | Software and hardware strings |
 | `gnss pps` | CFG-TP 06 03 | Period and width in µs, mode, polarity, time base, time source, delay in seconds and raw hex payload |
+| `gnss nav-dop` (`dop`) | NAV-DOP 01 01 | Receiver runtime in ms, position, horizontal, vertical, north, east and time DOP |
+| `gnss nav-clock` (`clock`) | NAV-CLOCK 01 11 | Clock frequency bias, accuracy estimates and GPS, BeiDou and GLONASS time details |
+| `gnss tim-tp` (`tp`) | TIM-TP 02 00 | Next pulse quantization error in seconds and ns, week and time of week in seconds, reference time and UTC validity |
+| `gnss cfg-tmode` (`tmode`) | CFG-TMODE 06 06 | Timing mode, ECEF fixed position and variance, survey duration and variance limit |
 
-CFG-RATE is the documented L76K control query. MON-VER and CFG-TP come
-from the broader CASIC protocol and may be unsupported. Mode and time
-base codes vary by firmware. A negative acknowledgement indicates rejection.
+Names are case insensitive. `pps` still queries the pulse configuration;
+`tim-tp` queries the next pulse's timing information. All four new queries
+include the original payload as `raw` hex. Nonfinite numeric fields are JSON
+null. NAV-CLOCK includes raw accuracy fields because CASIC revisions differ
+on `tAcc` scaling: `time_sigma_ns_assuming_m2` uses the 85-page specification's
+range variance and `time_sigma_ns_assuming_s2` the older specification's
+time variance. Neither interpretation is verified for the L76K. The frequency
+estimates use the documented 1/c and 1/c² scales. TIM-TP flags and signed
+quantization error are reported without applying a correction to UTC.
+CFG-TMODE modes 0, 1 and 2 mean auto, survey-in and fixed respectively. Its
+protocol overview lists 28 bytes but the detailed layout lists 40. A valid
+28-byte reply is returned as raw hex with `decoded: false`, not guessed.
+
+CFG-RATE is the documented L76K control query. The other queries come from
+the broader [CASIC protocol specification](https://espruino.microcosm.app/api/v1/files/68b597874e0a617692ebebc6a878032f76b34272.pdf)
+and may be unsupported. Mode and time base codes vary by firmware. The
+diagnostics never set a timing mode or enable periodic message output.
+A negative acknowledgement indicates rejection.
 A timeout after two seconds is inconclusive, especially if CFG-RATE also
 times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
 

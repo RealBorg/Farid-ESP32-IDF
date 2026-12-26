@@ -116,25 +116,77 @@ def idle_serial_lines(port):
             raise
 
 
-def gnss(args):
-    output = io.BytesIO()
-    run(args, "gnss", args.query.encode(), output)
-    data = output.getvalue()
-    if len(data) != {"version": 64, "rate": 4, "pps": 16}[args.query]:
+GNSS_LENGTHS = {"version": (64,), "rate": (4,), "pps": (16,), "nav-dop": (28,),
+                "nav-clock": (64,), "tim-tp": (24,), "cfg-tmode": (40, 28)}
+GNSS_ALIASES = {"dop": "nav-dop", "clock": "nav-clock", "tp": "tim-tp", "tmode": "cfg-tmode"}
+C = 299792458
+
+
+def finite(value):
+    return value if math.isfinite(value) else None
+
+
+def sigma(variance, scale):
+    return math.sqrt(variance) * scale if variance >= 0 and math.isfinite(variance) else None
+
+
+def decode_gnss(query, data):
+    if len(data) not in GNSS_LENGTHS[query]:
         raise ValueError("unexpected GNSS payload length")
-    if args.query == "version":
+    if query == "version":
         sw, hw = struct.unpack("<32s32s", data)
         result = {key: value.split(b"\0", 1)[0].decode("ascii", "replace")
                   for key, value in (("software", sw), ("hardware", hw))}
-    elif args.query == "rate":
+    elif query == "rate":
         result = {"position_interval_ms": struct.unpack_from("<H", data)[0]}
-    else:
+    elif query == "pps":
         period, width, mode, polarity, base, source, delay = struct.unpack("<IIBBBBf", data)
         # Mode and time base codes differ between CASIC revisions.
         result = dict(interval_us=period, width_us=width, mode=mode, polarity=polarity,
                       time_base=base, time_source=source,
-                      user_delay_s=delay if math.isfinite(delay) else None, raw=data.hex())
-    print(json.dumps(result))
+                      user_delay_s=finite(delay), raw=data.hex())
+    elif query == "nav-dop":
+        runtime, *dops = struct.unpack("<I6f", data)
+        result = dict(runtime_ms=runtime, **dict(zip(
+            ("pdop", "hdop", "vdop", "ndop", "edop", "tdop"), map(finite, dops))), raw=data.hex())
+    elif query == "nav-clock":
+        runtime, bias, tacc, facc = struct.unpack_from("<I3f", data)
+        systems = {}
+        for i, system in enumerate(("gps", "beidou", "glonass")):
+            tow, dt_utc, week, leap, valid = struct.unpack_from("<dfHbB", data, 16 + i * 16)
+            systems[system] = dict(tow_ms=finite(tow), utc_fraction_s=finite(dt_utc),
+                                   week=week, leap_seconds=leap, valid=valid)
+        # The 85-page CASIC specification scales tAcc and fAcc by 1/c^2.
+        # An older revision gives tAcc directly in s^2; retain both interpretations.
+        result = dict(runtime_ms=runtime, frequency_bias_raw=finite(bias),
+                      time_accuracy_raw=finite(tacc), frequency_accuracy_raw=finite(facc),
+                      frequency_bias_ppb=finite(bias / C * 1e9),
+                      time_sigma_ns_assuming_m2=sigma(tacc, 1e9 / C),
+                      time_sigma_ns_assuming_s2=sigma(tacc, 1e9),
+                      frequency_sigma_ppb=sigma(facc, 1e9 / C), systems=systems, raw=data.hex())
+    elif query == "tim-tp":
+        runtime, qerr, tow, week, reference, valid, _ = struct.unpack("<IfdHBBI", data)
+        result = dict(runtime_ms=runtime, quantization_error_s=finite(qerr),
+                      quantization_error_ns=finite(qerr * 1e9), tow_s=finite(tow), week=week,
+                      reference_time=reference, time_base=reference >> 4,
+                      time_source=reference & 15, utc_valid=valid, raw=data.hex())
+    elif len(data) == 40:  # CFG-TMODE, detailed 40-byte layout
+        mode, x, y, z, var, duration, limit = struct.unpack("<I3dfIf", data)
+        result = dict(payload_length=len(data), mode=mode,
+                      mode_name={0: "auto", 1: "survey-in", 2: "fixed"}.get(mode),
+                      fixed_pos_x_m=finite(x), fixed_pos_y_m=finite(y), fixed_pos_z_m=finite(z),
+                      fixed_pos_var_m2=finite(var), survey_min_duration_s=duration,
+                      survey_var_limit_m2=finite(limit), raw=data.hex())
+    else:  # CFG-TMODE, 28-byte length in the protocol overview; layout is unverified.
+        result = dict(payload_length=len(data), decoded=False, raw=data.hex())
+    return result
+
+
+def gnss(args):
+    query = GNSS_ALIASES.get(args.query, args.query)
+    output = io.BytesIO()
+    run(args, "gnss", query.encode(), output)
+    print(json.dumps(decode_gnss(query, output.getvalue()), allow_nan=False))
 
 
 def check_config(data):
@@ -227,7 +279,8 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("ls", "reboot", "poweroff", "sendbeacon"):
         sub.add_parser(name)
-    sub.add_parser("gnss").add_argument("query", choices=("version", "rate", "pps"))
+    sub.add_parser("gnss").add_argument("query", type=str.lower,
+                                        choices=(*GNSS_LENGTHS, *GNSS_ALIASES))
     sub.add_parser("sendmessage").add_argument("text")
     sub.add_parser("cat").add_argument("name")
     sub.add_parser("rm").add_argument("name")

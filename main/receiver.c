@@ -319,10 +319,7 @@ const char *gnss_query(const char *name, uint8_t out[64], size_t *size)
 {
     if (!BOARD_GNSS)
         return "no GNSS on this board";
-    casic_query_t q = !strcmp(name, "version") ? CASIC_VERSION
-                      : !strcmp(name, "rate")  ? CASIC_RATE
-                      : !strcmp(name, "pps")   ? CASIC_PPS
-                                               : CASIC_COUNT;
+    casic_query_t q = casic_query_by_name(name);
     if (q == CASIC_COUNT)
         return "unknown GNSS query";
     if (paused)

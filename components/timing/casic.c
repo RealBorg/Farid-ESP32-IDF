@@ -1,11 +1,26 @@
 #include "casic.h"
 #include <string.h>
 
-// The USB interface can only poll these three messages, never supply a payload.
+// The USB interface can only poll these messages, never supply a payload.
 static const struct {
+    const char *name;
     uint8_t cls, id, len;
 } commands[CASIC_COUNT] = {
-    [CASIC_VERSION] = {10, 4, 64}, [CASIC_RATE] = {6, 4, 4}, [CASIC_PPS] = {6, 3, 16}};
+    [CASIC_VERSION] = {"version", 10, 4, 64},
+    [CASIC_RATE] = {"rate", 6, 4, 4},
+    [CASIC_PPS] = {"pps", 6, 3, 16},
+    [CASIC_NAV_DOP] = {"nav-dop", 1, 1, 28},
+    [CASIC_NAV_CLOCK] = {"nav-clock", 1, 0x11, 64},
+    [CASIC_TIM_TP] = {"tim-tp", 2, 0, 24},
+    [CASIC_CFG_TMODE] = {"cfg-tmode", 6, 6, 40}};
+
+casic_query_t casic_query_by_name(const char *name)
+{
+    for (unsigned i = 0; i < CASIC_COUNT; i++)
+        if (!strcmp(name, commands[i].name))
+            return (casic_query_t)i;
+    return CASIC_COUNT;
+}
 
 bool casic_request(casic_query_t q, uint8_t out[10])
 {
@@ -51,7 +66,10 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
     uint32_t sum = 0;
     for (unsigned i = 2; i < len + 6; i += 4)
         sum += word(b + i);
-    if (sum != word(b + len + 6) || (reply && len != commands[q].len))
+    // The TMODE overview lists 28 bytes, while its detailed layout specifies 40.
+    // Keep a checked 28-byte reply for raw diagnostics, without guessing its layout.
+    bool expected_length = len == commands[q].len || (q == CASIC_CFG_TMODE && len == 28);
+    if (sum != word(b + len + 6) || (reply && !expected_length))
         *status = CASIC_INVALID;
     else
         *status = nack ? CASIC_NACK : CASIC_OK;

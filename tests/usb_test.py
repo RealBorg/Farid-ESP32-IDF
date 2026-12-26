@@ -235,12 +235,17 @@ with tempfile.TemporaryDirectory() as tmp:
             cli("sendmessage", "hello §")
             cli("sendbeacon")
             if os.getenv("V3"):
-                cli("gnss","pps",ok=False)
+                for query in ("pps", "nav-dop", "nav-clock", "tim-tp", "cfg-tmode"):
+                    cli("gnss", query, ok=False, error=b"no GNSS on this board")
             else:
                 assert json.loads(cli("gnss","version")) == {"software":"FW","hardware":"HW"}
                 assert json.loads(cli("gnss","rate")) == {"position_interval_ms":1000}
                 tp=json.loads(cli("gnss","pps"))
                 assert (tp["interval_us"],tp["width_us"],tp["mode"])==(1000000,100000,3)
+                assert json.loads(cli("gnss", "NAV-DOP"))["tdop"] == 1
+                assert len(bytes.fromhex(json.loads(cli("gnss", "clock"))["raw"])) == 64
+                assert json.loads(cli("gnss", "tim-tp"))["utc_valid"] == 3
+                assert json.loads(cli("gnss", "tmode"))["mode_name"] == "fixed"
                 cli("gnss","set",ok=False)
             (storage / "clockstate.json").write_bytes(b'{"baud":')
             cli("reboot")

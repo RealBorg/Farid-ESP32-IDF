@@ -95,10 +95,18 @@ const char *gnss_query(const char *name,uint8_t out[64],size_t *len)
         out[0]=0xe8;out[1]=3;*len=4;
     } else if(!strcmp(name,"version")){
         memcpy(out,"FW",2);memcpy(out+32,"HW",2);*len=64;
-    } else {
+    } else if(!strcmp(name,"pps")){
         const uint8_t sample[]={0x40,0x42,15,0,0xa0,0x86,1,0,3};
         memcpy(out,sample,sizeof sample);*len=16;
-    }
+    } else if(!strcmp(name,"nav-dop")){
+        *len=28;out[26]=0x80;out[27]=0x3f; // TDOP = 1.0
+    } else if(!strcmp(name,"nav-clock")){
+        *len=64;
+    } else if(!strcmp(name,"tim-tp")){
+        *len=24;out[18]=0x11;out[19]=3;
+    } else if(!strcmp(name,"cfg-tmode")){
+        *len=40;out[0]=2;
+    } else return "unknown GNSS query";
     return NULL;
 }
 bool send_beacon(void)

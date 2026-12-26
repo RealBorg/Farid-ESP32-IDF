@@ -9,6 +9,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
   tests/casic.c components/timing/casic.c -o "$tmp/casic"
 "$tmp/casic"
+python3 tests/gnss_test.py
 if [ "${LONG_TEST:-0}" = 1 ]; then
     cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Icomponents/timing/include \
       tests/long_rate.c components/timing/*.c -lm -o "$tmp/long_rate"
