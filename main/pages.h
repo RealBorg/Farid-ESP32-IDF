@@ -18,6 +18,4 @@ bool tracks_save(void);
 void track_record(position_t nav, int64_t sec);
 void track_status(cJSON *o);
 esp_err_t track_delete(httpd_req_t *req);
-void tracks_quiesce(void);
-void tracks_resume(void);
 bool tracks_flush_locked(void);

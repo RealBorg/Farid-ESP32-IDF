@@ -18,7 +18,9 @@
 #define CLOCK_PATH "/tracks/clockstate.json"
 #endif
 #define KEY cJSON_GetObjectItemCaseSensitive
+#ifndef POSITION_PATH
 #define POSITION_PATH "/tracks/position.json"
+#endif
 
 #ifdef CONFIG_FARID_PPS
 #define DEFAULT_PPS 1

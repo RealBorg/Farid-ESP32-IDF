@@ -18,8 +18,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #define CHUNK 2048
+#ifndef USB_FILES_ROOT
+#define USB_FILES_ROOT "/tracks"
+#endif
+#define FILE_NAME_MAX 255
+#define UPLOAD_TEMP USB_FILES_ROOT "/.farid-upload.tmp"
 static char session[10];
 static unsigned sequence;
 static char *line;
@@ -73,23 +82,32 @@ static bool receive(int timeout_ms)
     return false;
 }
 
+// Decode in place. File chunks may contain any byte; command arguments may not.
+static bool decode_hex(char *data, size_t limit, size_t *size)
+{
+    size_t len = strlen(data);
+    if (len % 2 || len / 2 > limit)
+        return false;
+    for (size_t i = 0; i < len; i += 2) {
+        int a = digit(data[i]), b = digit(data[i + 1]);
+        if (a < 0 || b < 0)
+            return false;
+        data[i / 2] = a * 16 + b;
+    }
+    *size = len / 2;
+    return true;
+}
+
 static char *payload(void)
 {
     char *start = strchr(line + 10, ' ');
     if (!start)
         return NULL;
     *start++ = 0;
-    size_t len = strlen(start);
-    if (len % 2 || len > CONFIG_LIMIT * 2)
+    size_t size;
+    if (!decode_hex(start, CONFIG_LIMIT, &size) || memchr(start, 0, size))
         return NULL;
-    char *out = start;
-    for (size_t i = 0; i < len; i += 2) {
-        int a = digit(start[i]), b = digit(start[i + 1]);
-        if (a < 0 || b < 0 || !(a || b))
-            return NULL;
-        *out++ = a * 16 + b;
-    }
-    *out = 0;
+    start[size] = 0;
     return start;
 }
 
@@ -134,6 +152,184 @@ static bool send_data(void *ctx, const char *data, size_t n)
     return true;
 }
 
+// The USB namespace consists of actual regular files in the LittleFS root.
+static bool file_name(const char *name)
+{
+    size_t n = strlen(name);
+    if (!n || n > FILE_NAME_MAX || !strcmp(name, ".") || !strcmp(name, "..") ||
+        !strcmp(name, ".farid-upload.tmp") || !strcmp(name, "config.json.tmp") ||
+        !strcmp(name, "clockstate.json.tmp") || !strcmp(name, "position.json.tmp"))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        if (*p < 32 || *p == 127 || *p == '/' || *p == '\\')
+            return false;
+    return true;
+}
+
+static bool state_file(const char *name)
+{
+    return !strcmp(name, "config.json") || !strcmp(name, "clockstate.json") ||
+           !strcmp(name, "position.json");
+}
+
+// Serialize saved track I/O with HTTP and autosave, without accessing the RAM ring.
+// Checkpoints use the housekeeping lock. Unrelated files have only the USB task
+// as their owner and may be transferred while tracking and checkpoints continue.
+static void file_lock(const char *name)
+{
+    if (state_file(name))
+        state_files_lock();
+    else if (!strcmp(name, "nav_track.csv"))
+        tracks_quiesce();
+}
+static void file_unlock(const char *name)
+{
+    if (state_file(name))
+        state_files_unlock();
+    else if (!strcmp(name, "nav_track.csv"))
+        tracks_resume();
+}
+
+static const char *file_error(int error)
+{
+    if (error == ENOENT)
+        return "File not found";
+    if (error == ENOSPC)
+        return "LittleFS full";
+    return "LittleFS file operation failed";
+}
+
+static const char *list_files(void)
+{
+    DIR *dir = opendir(USB_FILES_ROOT);
+    if (!dir)
+        return file_error(errno);
+    const char *error = NULL;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno)
+                error = file_error(errno);
+            break;
+        }
+        if (!file_name(entry->d_name))
+            continue;
+        char path[sizeof USB_FILES_ROOT + FILE_NAME_MAX + 1];
+        snprintf(path, sizeof path, "%s/%s", USB_FILES_ROOT, entry->d_name);
+        struct stat st;
+        if (stat(path, &st)) {
+            if (errno == ENOENT) // A concurrent checkpoint or track change.
+                continue;
+            error = file_error(errno);
+            break;
+        }
+        if (!S_ISREG(st.st_mode))
+            continue;
+        if (!send_data(NULL, entry->d_name, strlen(entry->d_name)) || !send_data(NULL, "\n", 1)) {
+            error = "USB transfer interrupted";
+            break;
+        }
+    }
+    closedir(dir);
+    return error;
+}
+
+static const char *direct_file(const char *name, bool remove_file)
+{
+    if (!file_name(name))
+        return "Invalid file name";
+    // The receive buffer is reused by send_data(), so keep the name and path.
+    char saved[FILE_NAME_MAX + 1], path[sizeof USB_FILES_ROOT + FILE_NAME_MAX + 1];
+    strcpy(saved, name);
+    snprintf(path, sizeof path, "%s/%s", USB_FILES_ROOT, saved);
+    const char *error = NULL;
+    file_lock(saved);
+    struct stat st;
+    if (stat(path, &st))
+        error = file_error(errno);
+    else if (!S_ISREG(st.st_mode))
+        error = "Not a regular file";
+    else if (remove_file) {
+        if (unlink(path))
+            error = file_error(errno);
+    } else {
+        FILE *f = fopen(path, "rb");
+        if (!f)
+            error = file_error(errno);
+        else {
+            char buf[CHUNK];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)))
+                if (!send_data(NULL, buf, n)) {
+                    error = "USB transfer interrupted";
+                    break;
+                }
+            if (ferror(f))
+                error = "LittleFS read failed";
+            if (fclose(f) && !error)
+                error = "LittleFS read failed";
+        }
+    }
+    file_unlock(saved);
+    return error;
+}
+
+// Each ready reply grants exactly one chunk (or end) for that sequence number.
+// Stage the binary upload under a reserved name and publish only after fsync.
+static const char *put_file(const char *name)
+{
+    if (!file_name(name))
+        return "Invalid file name";
+    if (!strcmp(name, "config.json"))
+        return "Use validated config.json upload";
+    char saved[FILE_NAME_MAX + 1], path[sizeof USB_FILES_ROOT + FILE_NAME_MAX + 1];
+    strcpy(saved, name);
+    snprintf(path, sizeof path, "%s/%s", USB_FILES_ROOT, saved);
+    int fd = open(UPLOAD_TEMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return file_error(errno);
+    const char *error = NULL;
+    for (;;) {
+        unsigned expected = sequence;
+        usb_reply("ready", "", 0);
+        if (!receive(3000)) {
+            error = "USB upload interrupted";
+            break;
+        }
+        char prefix[40];
+        snprintf(prefix, sizeof prefix, "%s end %u", session, expected);
+        if (!strcmp(line, prefix))
+            break;
+        int n = snprintf(prefix, sizeof prefix, "%s chunk %u ", session, expected);
+        size_t size;
+        if (strncmp(line, prefix, n) || !decode_hex(line + n, CHUNK, &size) || !size) {
+            error = "Invalid USB upload chunk";
+            break;
+        }
+        ssize_t written = write(fd, line + n, size);
+        if (written != (ssize_t)size) {
+            error = written < 0 ? file_error(errno) : "LittleFS short write";
+            break;
+        }
+    }
+    if (!error && fsync(fd))
+        error = file_error(errno);
+    if (close(fd) && !error)
+        error = file_error(errno);
+    if (!error) {
+        // Only the final replacement needs to exclude track export/save or
+        // checkpoint writers. The old file remains intact during transfer.
+        file_lock(saved);
+        if (rename(UPLOAD_TEMP, path))
+            error = file_error(errno);
+        file_unlock(saved);
+    }
+    if (error)
+        unlink(UPLOAD_TEMP);
+    return error;
+}
+
 static void accepted(void)
 {
     usb_reply("ok", "", 0);
@@ -153,30 +349,31 @@ static void usb_task(void *arg)
             continue;
         const char *cmd = line + 10;
         bool ok = false;
-        if (!strcmp(cmd, "ls")) {
-            char *cfg = config_read();
-            char *state = download_clockstate();
-            const char *names = cfg ? "config.json\n" : "";
-            ok = send_data(NULL, names, strlen(names)) &&
-                 (!state || send_data(NULL, "clockstate.json\n", sizeof "clockstate.json\n" - 1)) &&
-                 send_data(NULL, "nav_track.csv\n", sizeof "nav_track.csv\n" - 1);
-            free(cfg);
-            free(state);
-        } else if (!strcmp(cmd, "config") || !strcmp(cmd, "clock")) {
-            char *cfg = !strcmp(cmd, "config") ? config_read() : download_clockstate();
-            ok = cfg && send_data(NULL, cfg, strlen(cfg));
-            free(cfg);
-        } else if (!strcmp(cmd, "upload")) {
-            const char *err = tracks_mounted() ? upload_config(data) : "LittleFS not mounted (tracks)";
+        if (!strcmp(cmd, "ls") || !strcmp(cmd, "cat") || !strcmp(cmd, "rm") ||
+            !strcmp(cmd, "put") || !strcmp(cmd, "track") || !strcmp(cmd, "clear") ||
+            !strcmp(cmd, "config") || !strcmp(cmd, "clock") || !strcmp(cmd, "upload")) {
+            const char *err = NULL;
+            if (!tracks_mounted())
+                err = "LittleFS not mounted (tracks)";
+            else if (!strcmp(cmd, "ls"))
+                err = list_files();
+            else if (!strcmp(cmd, "upload"))
+                err = upload_config(data);
+            else if (!strcmp(cmd, "put"))
+                err = put_file(data);
+            else if (!strcmp(cmd, "cat") || !strcmp(cmd, "rm"))
+                err = direct_file(data, !strcmp(cmd, "rm"));
+            else {
+                // Older clients also get direct disk access, never the virtual HTTP track.
+                const char *name = !strcmp(cmd, "config") ? "config.json"
+                                   : !strcmp(cmd, "clock") ? "clockstate.json" : "nav_track.csv";
+                err = direct_file(name, !strcmp(cmd, "clear"));
+            }
             if (err) {
                 usb_reply("error", err, strlen(err));
                 continue;
             }
             ok = true;
-        } else if (!strcmp(cmd, "track")) {
-            ok = tracks_export(send_data, NULL);
-        } else if (!strcmp(cmd, "clear")) {
-            ok = tracks_clear();
         } else if (!strcmp(cmd, "gnss")) {
             uint8_t buf[64];
             size_t len = 0;
@@ -210,6 +407,9 @@ void usb_start(void)
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
     usb_serial_jtag_vfs_use_driver();
 #endif
+    // Discard an incomplete upload left by a reset/power loss.
+    if (tracks_mounted())
+        (void)unlink(UPLOAD_TEMP);
     line = malloc(2 * CONFIG_LIMIT + 65);
     ESP_ERROR_CHECK(line && xTaskCreate(usb_task, "faridctl", 10240, NULL, 3, NULL) == pdPASS
                         ? ESP_OK

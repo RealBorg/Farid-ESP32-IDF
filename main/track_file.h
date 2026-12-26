@@ -26,5 +26,5 @@ bool append_track(const char *path, const point_t *copy, unsigned n);
 bool export_track(const char *path, const point_t *copy, unsigned n, csv_sink_t send, void *ctx);
 bool clear_track(const char *path);
 bool tracks_mounted(void);
-bool tracks_clear(void);
-bool tracks_export(csv_sink_t sink, void *ctx);
+void tracks_quiesce(void);
+void tracks_resume(void);

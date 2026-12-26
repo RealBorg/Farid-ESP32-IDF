@@ -62,6 +62,11 @@ int main(int argc, char **argv)
     rows = 0;
     assert(export_track(path, copy, 1, count_rows, NULL) && rows == 31 * CAPACITY + 3);
     assert(clear_track(path) && clear_track(path));
+    // Removing only the saved file does not touch the pending ring;
+    // a virtual export still sees the pending point and one CSV header.
+    assert(buffer_copy(&ram, copy) == 1 && copy[0].sec == sec + INTERVAL);
+    rows = 0;
+    assert(export_track(path, copy, 1, count_rows, NULL) && rows == 2);
     rows = 0;
     assert(export_track(path, copy, 0, count_rows, NULL) && rows == 1);
     for (unsigned i = 2; i <= CAPACITY + 1; i++)

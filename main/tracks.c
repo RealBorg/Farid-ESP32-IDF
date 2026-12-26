@@ -155,7 +155,7 @@ bool tracks_flush_locked(void)
     return ok;
 }
 
-bool tracks_clear(void)
+static bool tracks_clear(void)
 {
     xSemaphoreTake(file, portMAX_DELAY);
     bool ok = mounted && clear_track(TRACK_PATH);
@@ -182,7 +182,7 @@ static bool send_csv(void *req, const char *data, size_t len)
     return httpd_resp_send_chunk(req, data, len) == ESP_OK;
 }
 
-bool tracks_export(csv_sink_t sink, void *ctx)
+static bool tracks_export(csv_sink_t sink, void *ctx)
 {
     xSemaphoreTake(file, portMAX_DELAY);
     unsigned n = pending_copy(NULL);

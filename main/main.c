@@ -1,6 +1,7 @@
 #include "observations.h"
 #include "block.h"
 #include "pages.h"
+#include "track_file.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
@@ -109,12 +110,14 @@ void device_sleep(bool shutdown)
     sleep_request(shutdown, NULL);
 }
 
-char *download_clockstate(void)
+void state_files_lock(void)
 {
     xSemaphoreTake(housekeeping, portMAX_DELAY);
-    char *data = clockstate_read();
+}
+
+void state_files_unlock(void)
+{
     xSemaphoreGive(housekeeping);
-    return data;
 }
 
 const char *upload_config(const char *data)

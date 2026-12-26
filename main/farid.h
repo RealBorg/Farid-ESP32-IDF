@@ -38,7 +38,9 @@ void usb_start(void);
 void sleep_request(bool shutdown, void (*accepted)(void));
 void reboot_request(void (*accepted)(void));
 const char *upload_config(const char *data);
-char *download_clockstate(void);
+// Serialize direct access to configuration and persisted state with housekeeping.
+void state_files_lock(void);
+void state_files_unlock(void);
 void remote_time(unsigned slot, mapping_t m);
 mapping_t clock_snapshot(clock_bank_t *copy, activity_t *activity);
 void clock_housekeeping(void);

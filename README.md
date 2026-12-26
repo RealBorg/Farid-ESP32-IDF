@@ -104,8 +104,9 @@ schema without opening a serial port or printing credentials. Static IP
 configuration requires a dotted IPv4 netmask. Leave the gateway blank for LAN-only
 access or supply a different host address on the same subnet for routing. With older firmware a failed upload returns a generic
 error. Check SYS LOG for `Tracks RAM only: mount failed` if validation
-passes. The virtual CSV entry in `faridctl ls` also exists in RAM-only
-mode. Back up existing files before considering any partition erasure.
+passes. USB file commands require a mounted filesystem; RAM-only navigation
+tracking remains accessible through HTTP. Back up existing files before
+considering any partition erasure.
 
 The firmware uses `config.json` on LittleFS. It no longer reads the former
 `farid_cfg` or `farid_state` partitions. Save pending track points before the
@@ -128,6 +129,10 @@ the command. Only one program should use the port at a time.
 ./faridctl cp :config.json .
 ./faridctl cp config.json :
 ./faridctl rm nav_track.csv
+./faridctl cp notes.txt :
+./faridctl cp photo.jpg :image.jpg
+./faridctl cp :image.jpg .
+./faridctl rm image.jpg
 ./faridctl sendmessage "text"
 ./faridctl sendbeacon
 ./faridctl gnss rate
@@ -137,14 +142,30 @@ the command. Only one program should use the port at a time.
 ./faridctl poweroff
 ```
 
-- The USB file list includes a virtual `nav_track.csv` even when empty. Both
-  `cat` and `cp` stream saved and pending points. **rm clears both stores.**
-  Downloads to local paths replace the destination on successful transfer.
-- Only `config.json` accepts uploads (UTF-8, max 4096 bytes). For a differently
-  named local file use `./faridctl cp board.json :config.json`. The board
-  checks settings before replacing the file. Reboot to apply. Keep private
-  copies outside version control. Anyone with USB access can read the PSK.
-  Credentials are plaintext on flash. HTTP has no config file endpoint.
+- USB provides direct access to regular files in the LittleFS root.
+  `ls` lists only existing files, `cat` and `cp :file destination` return
+  their exact saved bytes, and `rm` deletes the named file on flash.
+  In particular, `nav_track.csv` appears only when it exists on flash;
+  USB commands neither export nor clear unsaved RAM tracking points.
+  Autosave or SAVE TRACKING can create the file again after deletion.
+  HTTP GET and DELETE of `/nav_track.csv` still operate on both saved
+  and pending points.
+- `cp localfile :` uploads under the local basename; `cp localfile :name`
+  uploads under a chosen name. General files can contain arbitrary binary
+  data (including empty files) and are streamed in 2 KiB chunks, limited
+  by available filesystem space rather than a fixed JSON size. Remote names
+  are single UTF-8 filenames up to 255 bytes, not directory paths. Internal
+  temporary filenames are reserved. Downloads replace local destinations
+  only on success; uploads stage a new file and rename it after a complete
+  successful transfer, so a replacement requires enough free space for both
+  versions until the commit.
+- Uploads to `config.json` retain the validated UTF-8 JSON path (max 4096
+  bytes). For a differently named local file use
+  `./faridctl cp board.json :config.json`. Reboot to apply configuration
+  changes. Keep private copies outside version control. Anyone with USB
+  access can read the PSK. Credentials are plaintext on flash. HTTP has no
+  config file endpoint. Use the matching updated firmware and `faridctl`
+  for generic file commands.
 - USB sends use the configured LoRa profile and require `lora.tx=1`. Success means queued. Messages take 1–249 UTF-8 bytes.
 - Reboot and deep sleep flush pending points if the **running** autosave
   interval is nonzero. Otherwise save manually first. Press the button to wake.
@@ -156,14 +177,15 @@ the command. Only one program should use the port at a time.
   1 for GPIO41 capture or 0 for NMEA only. Signed `gnss.calibration_us` adds
   to the NMEA UTC estimate in addition to wire time and the learned correction for that mode.
   It never shifts PPS observations.
-- The firmware keeps the warm start estimate in a separate `clockstate.json`.
-  Inspect it with `./faridctl cat clockstate.json` or download it with
-  `./faridctl cp :clockstate.json .`. USB access to this file is read-only.
-  A missing or corrupt checkpoint starts calibration afresh.
-- Both JSON files are assembled in memory first. For each changed file the
-  firmware opens the destination with `O_TRUNC`, writes the complete buffer
-  once and closes it. A failed write or power loss can leave a damaged file.
-  Keep a private local copy of your config. Track saves still append CSV rows.
+- The firmware keeps the warm start estimate in `clockstate.json` and the
+  retained position in `position.json`. These are regular files on flash
+  and can be inspected with `faridctl cat` or downloaded with `faridctl cp`.
+  The running firmware may update or recreate its state files; replacing or
+  removing them can discard saved calibration or the retained fix on reboot.
+  Keep backups before changing them.
+- Config and state checkpoints are assembled in memory and committed by
+  writing a temporary file, syncing it and renaming it over the old file.
+  Track saves still append CSV rows.
 
 ## HOME and battery profiles
 

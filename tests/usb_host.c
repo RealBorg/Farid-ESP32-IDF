@@ -20,8 +20,10 @@
 #define usb_serial_jtag_vfs_use_driver() ((void)0)
 #define esp_rom_crc32_le crc32
 #define vTaskDelay(ms) ((void)0)
-#define CONFIG_PATH "config.json"
-#define CLOCK_PATH "clockstate.json"
+#define USB_FILES_ROOT "storage"
+#define CONFIG_PATH USB_FILES_ROOT "/config.json"
+#define CLOCK_PATH USB_FILES_ROOT "/clockstate.json"
+#define POSITION_PATH USB_FILES_ROOT "/position.json"
 #include <fcntl.h>
 #include <string.h>
 
@@ -55,9 +57,26 @@ static int usb_serial_jtag_read_bytes(char *p, size_t n, int wait)
 #define uart_read_bytes(id, p, n, ms) usb_serial_jtag_read_bytes(p, n, ms)
 #include "usb.c"
 
-char *download_clockstate(void)
+static bool state_locked, track_locked;
+void state_files_lock(void)
 {
-    return clockstate_read();
+    assert(!state_locked && !track_locked);
+    state_locked = true;
+}
+void state_files_unlock(void)
+{
+    assert(state_locked);
+    state_locked = false;
+}
+void tracks_quiesce(void)
+{
+    assert(!track_locked && !state_locked);
+    track_locked = true;
+}
+void tracks_resume(void)
+{
+    assert(track_locked);
+    track_locked = false;
 }
 
 const char *upload_config(const char *data)
@@ -90,14 +109,8 @@ bool tracks_mounted(void)
 {
     return access("unmounted", F_OK) != 0;
 }
-bool tracks_clear(void)
-{
-    return clear_track("nav_track.csv");
-}
-bool tracks_export(csv_sink_t sink, void *ctx)
-{
-    return export_track("nav_track.csv", NULL, 0, sink, ctx);
-}
+// Do not provide tracks_export() or tracks_clear(): USB must not link to
+// the virtual HTTP operations that merge or clear pending RAM samples.
 void sleep_request(bool shutdown, void (*accepted)(void))
 {
     assert(shutdown);
