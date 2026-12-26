@@ -304,6 +304,7 @@ static void finish_block(void)
 typedef struct {
     casic_query_t query;
     int64_t deadline;
+    bool acknowledged;
 } poll_request_t;
 typedef struct {
     int64_t deadline;
@@ -324,7 +325,7 @@ const char *gnss_query(const char *name, uint8_t out[64], size_t *size)
         return "unknown GNSS query";
     if (paused)
         return "GNSS asleep";
-    poll_request_t req = {q, esp_timer_get_time() + 2 * SECOND};
+    poll_request_t req = {.query = q, .deadline = esp_timer_get_time() + 2 * SECOND};
     if (xQueueSend(requests, &req, 0) != pdTRUE)
         return "GNSS busy";
     poll_result_t result;
@@ -355,15 +356,17 @@ static void poll_gnss(bool ready, int64_t now)
 {
     if (active.deadline && now >= active.deadline) {
         binary.used = 0;
-        finish_query("CASIC timeout (check gnss rate for binary support)");
+        finish_query(active.acknowledged ? "CASIC one-shot acknowledged but no report received"
+                     : casic_oneshot(active.query) ? "CASIC one-shot timeout"
+                     : "CASIC timeout (check gnss rate for binary support)");
     }
     if (active.deadline || xQueueReceive(requests, &active, 0) != pdTRUE)
         return;
-    uint8_t frame[10];
+    uint8_t frame[CASIC_REQUEST_BYTES];
+    unsigned size = casic_request(active.query, frame);
     if (!ready || active.deadline <= now)
         finish_query("GNSS UART not ready");
-    else if (!casic_request(active.query, frame) ||
-             uart_write_bytes(UART_NUM_1, frame, sizeof frame) != (int)sizeof frame)
+    else if (!size || uart_write_bytes(UART_NUM_1, frame, size) != (int)size)
         finish_query("GNSS UART write failed");
 }
 
@@ -447,8 +450,11 @@ static void uart_task(void *arg)
                            &status)) {
                 if (status == CASIC_OK)
                     finish_query(NULL);
+                else if (status == CASIC_ACK)
+                    active.acknowledged = true; // Still waiting for the actual NAV/TIM report.
                 else if (status == CASIC_NACK)
-                    finish_query("receiver rejected CASIC query");
+                    finish_query(casic_oneshot(active.query) ? "receiver rejected CASIC one-shot request"
+                                                           : "receiver rejected CASIC query");
                 else if (status == CASIC_INVALID)
                     finish_query("invalid CASIC response");
                 continue;

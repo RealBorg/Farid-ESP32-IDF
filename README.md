@@ -673,8 +673,11 @@ of PPS, and a Wi-Fi disconnect. Verify unsynchronized LCL replies when all sourc
 ## Read-only L76K diagnostics
 
 On a V4 with the GNSS UART running, close the serial monitor and start with
-`./faridctl gnss rate`. Each command sends one zero-payload CASIC poll via
-the existing UART task. Replies go to USB as JSON. No query resets the
+`./faridctl gnss rate`. Configuration and version queries send a zero-payload
+CASIC poll; `nav-dop`, `nav-clock` and `tim-tp` request a single report via
+CFG-MSG (06 01, rate 0xFFFF), since direct NAV/TIM polls were rejected on
+the tested L76K. The existing UART task handles both requests. Replies go
+to USB as JSON. No query resets the
 receiver, writes settings, changes pulse output or flushes NMEA data.
 
 | Command | CASIC class and ID | Result |
@@ -704,7 +707,8 @@ CFG-RATE is the documented L76K control query. The other queries come from
 the broader [CASIC protocol specification](https://espruino.microcosm.app/api/v1/files/68b597874e0a617692ebebc6a878032f76b34272.pdf)
 and may be unsupported. Mode and time base codes vary by firmware. The
 diagnostics never set a timing mode or enable periodic message output.
-A negative acknowledgement indicates rejection.
+A negative acknowledgement indicates rejection. A CFG-MSG acknowledgement
+without the expected NAV/TIM report produces a distinct timeout message.
 A timeout after two seconds is inconclusive, especially if CFG-RATE also
 times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
 

@@ -1,7 +1,8 @@
 #include "casic.h"
 #include <string.h>
 
-// The USB interface can only poll these messages, never supply a payload.
+// The USB interface can only request these messages, never supply arbitrary
+// payloads. NAV and TIM reports use CFG-MSG's output-once rate (0xffff).
 static const struct {
     const char *name;
     uint8_t cls, id, len;
@@ -22,19 +23,35 @@ casic_query_t casic_query_by_name(const char *name)
     return CASIC_COUNT;
 }
 
-bool casic_request(casic_query_t q, uint8_t out[10])
-{
-    if ((unsigned)q >= CASIC_COUNT)
-        return false;
-    const uint8_t frame[] = {
-        0xba, 0xce, 0, 0, commands[q].cls, commands[q].id, 0, 0, commands[q].cls, commands[q].id};
-    memcpy(out, frame, sizeof frame);
-    return true;
-}
-
 static uint32_t word(const uint8_t *p)
 {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+bool casic_oneshot(casic_query_t q)
+{
+    return (unsigned)q < CASIC_COUNT && (commands[q].cls == 1 || commands[q].cls == 2);
+}
+
+unsigned casic_request(casic_query_t q, uint8_t out[CASIC_REQUEST_BYTES])
+{
+    if ((unsigned)q >= CASIC_COUNT)
+        return 0;
+    if (casic_oneshot(q)) {
+        // The L76K rejects direct NAV/TIM polls. Request one report only;
+        // do not set a periodic rate or save receiver configuration.
+        const uint8_t frame[10] = {0xba, 0xce, 4, 0, 6, 1,
+                                   commands[q].cls, commands[q].id, 0xff, 0xff};
+        memcpy(out, frame, sizeof frame);
+        uint32_t sum = word(out + 2) + word(out + 6);
+        for (unsigned i = 0; i < 4; i++)
+            out[10 + i] = sum >> (8 * i);
+        return 14;
+    }
+    const uint8_t frame[] = {
+        0xba, 0xce, 0, 0, commands[q].cls, commands[q].id, 0, 0, commands[q].cls, commands[q].id};
+    memcpy(out, frame, sizeof frame);
+    return sizeof frame;
 }
 
 bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t *status)
@@ -59,10 +76,13 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
     if ((unsigned)q >= CASIC_COUNT)
         return true;
     bool reply = b[4] == commands[q].cls && b[5] == commands[q].id;
-    bool nack =
-        b[4] == 5 && b[5] == 0 && len == 4 && b[6] == commands[q].cls && b[7] == commands[q].id;
-    if (!reply && !nack)
-        return true; // ACKs and unrelated messages
+    bool control = b[4] == 5 && len == 4;
+    bool target = control && b[6] == commands[q].cls && b[7] == commands[q].id;
+    bool cfg_msg = control && casic_oneshot(q) && b[6] == 6 && b[7] == 1;
+    bool nack = b[5] == 0 && (target || cfg_msg);
+    bool ack = b[5] == 1 && cfg_msg;
+    if (!reply && !nack && !ack)
+        return true; // Unrelated messages and direct-poll ACKs
     uint32_t sum = 0;
     for (unsigned i = 2; i < len + 6; i += 4)
         sum += word(b + i);
@@ -72,6 +92,6 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
     if (sum != word(b + len + 6) || (reply && !expected_length))
         *status = CASIC_INVALID;
     else
-        *status = nack ? CASIC_NACK : CASIC_OK;
+        *status = nack ? CASIC_NACK : ack ? CASIC_ACK : CASIC_OK;
     return true;
 }
