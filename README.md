@@ -712,6 +712,76 @@ without the expected NAV/TIM report produces a distinct timeout message.
 A timeout after two seconds is inconclusive, especially if CFG-RATE also
 times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
 
+## GNSS HTTP API
+
+All six GET routes poll the receiver on demand and return the most recent
+reply, rather than a cached copy. NAV and TIM reports use the same CFG-MSG
+output-once mechanism as the USB diagnostics. Requests are serialized with
+USB traffic; another in-flight query returns a busy error rather than
+consuming its response. No diagnostic enables periodic receiver output.
+
+| HTTP request | CASIC message | JSON fields |
+|---|---|---|
+| GET /gnss/cfg-tmode | 06 06 | `mode`, `fixedPosX`, `fixedPosY`, `fixedPosZ`, `fixedPosVar`, `svinMinDur`, `svinVarLimit` |
+| POST /gnss/cfg-tmode | 06 06 | Timing mode write; success is `{"ack":true,"mode":N}` |
+| GET /gnss/nav-sol | 01 02 | `posValid`, `numSV`, `ecefX`, `ecefY`, `ecefZ`, `pAcc` |
+| GET /gnss/tim-tp | 02 00 | `qErr`, `tow`, `wn`, `refTime`, `utcValid` |
+| GET /gnss/nav-clock | 01 11 | `freqBias`, `tAcc`, `fAcc` |
+| GET /gnss/nav-timeutc | 01 10 | `tAcc`, `valid`, UTC date/time fields |
+| GET /gnss/nav-dop | 01 01 | `pDop`, `hDop`, `vDop`, `nDop`, `eDop`, `tDop` |
+
+Reports also include receiver `runTime` in milliseconds. ECEF positions
+are doubles in metres; position variances (`pAcc`, `fixedPosVar`,
+`svinVarLimit`) are in m². TIM-TP `qErr` is an R4 float in seconds, and
+`tow` is an R8 double in seconds. The clock accuracy and bias fields are
+raw CASIC values, not converted standard deviations or ppb; CASIC
+revisions differ on their scaling. Validity flags are numeric, not
+booleans. Nonfinite numeric fields are JSON null. Zero accuracy or DOP
+is not evidence of a perfect fix. A 28-byte CFG-TMODE response is an
+error on HTTP (the USB diagnostic still returns raw bytes).
+
+Example, replacing the IP with one receiver's address:
+
+```sh
+base=http://192.168.1.104
+for report in cfg-tmode nav-sol tim-tp nav-clock nav-timeutc nav-dop; do
+    curl -sS "$base/gnss/$report"
+    echo
+done
+
+# Start a survey-in (minimum 300 seconds, variance limit 1 m²).
+curl -sS -H 'Content-Type: application/json' \
+    -d '{"mode":1,"svinMinDur":300,"svinVarLimit":1.0}' "$base/gnss/cfg-tmode"
+
+# Fixed mode: X, Y, Z must be the antenna's actual ECEF coordinates in m.
+# Substitute your own coordinates, e.g. from NAV-SOL after a valid fix:
+curl -sS -H 'Content-Type: application/json' \
+    -d "{\"mode\":2,\"fixedPosX\":$X,\"fixedPosY\":$Y,\"fixedPosZ\":$Z,\"fixedPosVar\":1.0}" \
+    "$base/gnss/cfg-tmode"
+
+# Return to autonomous mode.
+curl -sS -H 'Content-Type: application/json' -d '{"mode":0}' "$base/gnss/cfg-tmode"
+curl -sS "$base/gnss/cfg-tmode"
+```
+
+POST requires an application/json object with the fields for its mode,
+a positive survey duration and variance limit or finite, nonzero-vector
+ECEF coordinates and nonnegative fixed variance. Other modes or malformed
+bodies return HTTP 400; unsupported content types return 415. The handler
+sends the detailed 40-byte CFG-TMODE layout and only reports success after
+a checksum-verified ACK-ACK for 06 06. NACK/invalid responses return 502,
+timeout returns 504, and a busy, asleep or unavailable receiver (including
+V3, which lacks GNSS) returns 503. Poll again to inspect the effective mode.
+Unused fixed/survey fields are zeroed, with the default survey duration
+of 300 s outside survey mode. No CFG-CFG save or receiver reset is sent.
+An ACK is not proof that the L76K implements stationary timing, nor that
+survey-in has finished.
+
+This is a LAN administration endpoint: the HTTP server does not
+authenticate GNSS requests. Do not expose it to untrusted networks.
+The write endpoint changes the receiver configuration, not the ESP32
+clock estimator or PPS correction algorithm.
+
 ## Independent PPS and NMEA clocks
 
 Every dated GGA block updates exactly one serial clock. A valid position

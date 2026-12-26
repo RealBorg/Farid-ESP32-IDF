@@ -32,6 +32,10 @@ if [ -n "${IDF_PATH:-}" ]; then
     touch "$tmp/mock/driver/gpio.h" "$tmp/mock/driver/spi_master.h" \
       "$tmp/mock/freertos/FreeRTOS.h" "$tmp/mock/freertos/queue.h" \
       "$tmp/mock/esp_timer.h" "$tmp/mock/esp_netif.h" "$tmp/mock/esp_http_server.h"
+    cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+      -I"$tmp/mock" -Imain -Icomponents/timing/include -I"$json" \
+      tests/gnss_http.c components/timing/casic.c "$json/cJSON.c" -lm -o "$tmp/gnss_http"
+    "$tmp/gnss_http"
     for profile in v4 v3; do
         flags=""
         if [ "$profile" = v3 ]; then flags="-DCONFIG_FARID_V3"; fi

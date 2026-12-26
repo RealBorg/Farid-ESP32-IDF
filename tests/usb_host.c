@@ -87,7 +87,7 @@ bool send_text(const char *data)
 {
     return !strcmp(data, "hello §");
 }
-const char *gnss_query(const char *name,uint8_t out[64],size_t *len)
+const char *gnss_query(const char *name,uint8_t out[CASIC_PAYLOAD_BYTES],size_t *len)
 {
     if(!BOARD_GNSS) return "no GNSS on this board";
     memset(out,0,64);

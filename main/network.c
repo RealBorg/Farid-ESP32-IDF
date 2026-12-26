@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include "farid.h"
 #include "observations.h"
+#include "gnss_http.h"
 #include "pages.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -303,7 +304,7 @@ void network_start(void)
                         : ESP_ERR_NO_MEM);
     httpd_handle_t http;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 16;
     config.stack_size = 12288;
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
@@ -312,6 +313,7 @@ void network_start(void)
     httpd_uri_t uri = {.uri = "/time_stat.json", .method = HTTP_GET, .handler = status};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
     observations_register(http);
+    gnss_http_register(http); // Register exact routes before pages' GET wildcard.
     pages_register(http);
     stream_start();
 }

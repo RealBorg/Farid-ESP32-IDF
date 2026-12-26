@@ -1,10 +1,12 @@
 #pragma once
 #include "board.h"
+#include "casic.h"
 #include "settings.h"
 #include "ntp_client.h"
 void receiver_start(void);
-const char *gnss_query(const char *name, uint8_t out[64], size_t *size);
+const char *gnss_query(const char *name, uint8_t out[CASIC_PAYLOAD_BYTES], size_t *size);
 mapping_t snapshot(void);
+const char *gnss_set_tmode(const casic_tmode_t *mode);
 void network_start(void);
 void display_start(void);
 void stream_init(void);

@@ -1,5 +1,7 @@
 #include "casic.h"
 #include <string.h>
+#include <math.h>
+#include <float.h>
 
 // The USB interface can only request these messages, never supply arbitrary
 // payloads. NAV and TIM reports use CFG-MSG's output-once rate (0xffff).
@@ -13,7 +15,9 @@ static const struct {
     [CASIC_NAV_DOP] = {"nav-dop", 1, 1, 28},
     [CASIC_NAV_CLOCK] = {"nav-clock", 1, 0x11, 64},
     [CASIC_TIM_TP] = {"tim-tp", 2, 0, 24},
-    [CASIC_CFG_TMODE] = {"cfg-tmode", 6, 6, 40}};
+    [CASIC_CFG_TMODE] = {"cfg-tmode", 6, 6, CASIC_TMODE_BYTES},
+    [CASIC_NAV_SOL] = {"nav-sol", 1, 2, 72},
+    [CASIC_NAV_TIMEUTC] = {"nav-timeutc", 1, 0x10, 24}};
 
 casic_query_t casic_query_by_name(const char *name)
 {
@@ -23,9 +27,85 @@ casic_query_t casic_query_by_name(const char *name)
     return CASIC_COUNT;
 }
 
-static uint32_t word(const uint8_t *p)
+uint32_t casic_u32(const uint8_t *p)
 {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+uint16_t casic_u16(const uint8_t *p)
+{
+    return p[0] | (uint16_t)p[1] << 8;
+}
+
+float casic_r4(const uint8_t *p)
+{
+    uint32_t bits = casic_u32(p);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+double casic_r8(const uint8_t *p)
+{
+    uint64_t bits = casic_u32(p) | (uint64_t)casic_u32(p + 4) << 32;
+    double value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static void put32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = value >> (8 * i);
+}
+
+static void put_r4(uint8_t *p, float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    put32(p, bits);
+}
+
+static void put_r8(uint8_t *p, double value)
+{
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    put32(p, (uint32_t)bits);
+    put32(p + 4, bits >> 32);
+}
+
+unsigned casic_tmode_request(const casic_tmode_t *mode, uint8_t out[CASIC_REQUEST_BYTES])
+{
+    if (!mode || mode->mode > 2 ||
+        (mode->mode == 1 && (!mode->duration || !isfinite(mode->limit) ||
+                            mode->limit <= 0 || mode->limit > FLT_MAX || (float)mode->limit == 0)) ||
+        (mode->mode == 2 && (!isfinite(mode->x) || !isfinite(mode->y) || !isfinite(mode->z) ||
+                            (mode->x == 0 && mode->y == 0 && mode->z == 0) ||
+                            !isfinite(mode->var) || mode->var < 0 || mode->var > FLT_MAX ||
+                            (mode->var > 0 && (float)mode->var == 0))))
+        return 0;
+    memset(out, 0, CASIC_TMODE_BYTES + 10);
+    out[0] = 0xba;
+    out[1] = 0xce;
+    out[2] = CASIC_TMODE_BYTES;
+    out[4] = 6;
+    out[5] = 6;
+    uint8_t *p = out + 6;
+    put32(p, mode->mode);
+    if (mode->mode == 2) {
+        put_r8(p + 4, mode->x);
+        put_r8(p + 12, mode->y);
+        put_r8(p + 20, mode->z);
+        put_r4(p + 28, (float)mode->var);
+    }
+    put32(p + 32, mode->mode == 1 ? mode->duration : 300);
+    if (mode->mode == 1)
+        put_r4(p + 36, (float)mode->limit);
+    uint32_t sum = 0;
+    for (unsigned i = 2; i < CASIC_TMODE_BYTES + 6; i += 4)
+        sum += casic_u32(out + i);
+    put32(out + CASIC_TMODE_BYTES + 6, sum);
+    return CASIC_TMODE_BYTES + 10;
 }
 
 bool casic_oneshot(casic_query_t q)
@@ -43,7 +123,7 @@ unsigned casic_request(casic_query_t q, uint8_t out[CASIC_REQUEST_BYTES])
         const uint8_t frame[10] = {0xba, 0xce, 4, 0, 6, 1,
                                    commands[q].cls, commands[q].id, 0xff, 0xff};
         memcpy(out, frame, sizeof frame);
-        uint32_t sum = word(out + 2) + word(out + 6);
+        uint32_t sum = casic_u32(out + 2) + casic_u32(out + 6);
         for (unsigned i = 0; i < 4; i++)
             out[10 + i] = sum >> (8 * i);
         return 14;
@@ -73,25 +153,28 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
     if (p->used < len + 10)
         return true;
     p->used = 0;
+    bool write = q == CASIC_SET_TMODE;
+    if (write)
+        q = CASIC_CFG_TMODE;
     if ((unsigned)q >= CASIC_COUNT)
         return true;
-    bool reply = b[4] == commands[q].cls && b[5] == commands[q].id;
+    bool reply = !write && b[4] == commands[q].cls && b[5] == commands[q].id;
     bool control = b[4] == 5 && len == 4;
     bool target = control && b[6] == commands[q].cls && b[7] == commands[q].id;
     bool cfg_msg = control && casic_oneshot(q) && b[6] == 6 && b[7] == 1;
     bool nack = b[5] == 0 && (target || cfg_msg);
-    bool ack = b[5] == 1 && cfg_msg;
+    bool ack = b[5] == 1 && (cfg_msg || (write && target));
     if (!reply && !nack && !ack)
         return true; // Unrelated messages and direct-poll ACKs
     uint32_t sum = 0;
     for (unsigned i = 2; i < len + 6; i += 4)
-        sum += word(b + i);
+        sum += casic_u32(b + i);
     // The TMODE overview lists 28 bytes, while its detailed layout specifies 40.
     // Keep a checked 28-byte reply for raw diagnostics, without guessing its layout.
     bool expected_length = len == commands[q].len || (q == CASIC_CFG_TMODE && len == 28);
-    if (sum != word(b + len + 6) || (reply && !expected_length))
+    if (sum != casic_u32(b + len + 6) || (reply && !expected_length))
         *status = CASIC_INVALID;
     else
-        *status = nack ? CASIC_NACK : ack ? CASIC_ACK : CASIC_OK;
+        *status = nack ? CASIC_NACK : ack && !write ? CASIC_ACK : CASIC_OK;
     return true;
 }

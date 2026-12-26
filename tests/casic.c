@@ -36,9 +36,11 @@ int main(void)
         {0xba, 0xce, 4, 0, 6, 1, 1, 0x11, 0xff, 0xff, 5, 0x11, 5, 1},
         {0xba, 0xce, 4, 0, 6, 1, 2, 0, 0xff, 0xff, 6, 0, 5, 1},
         {0xba, 0xce, 0, 0, 6, 6, 0, 0, 6, 6},
+        {0xba, 0xce, 4, 0, 6, 1, 1, 2, 0xff, 0xff, 5, 2, 5, 1},
+        {0xba, 0xce, 4, 0, 6, 1, 1, 0x10, 0xff, 0xff, 5, 0x10, 5, 1},
     };
-    const char *names[] = {"version", "rate", "pps", "nav-dop", "nav-clock", "tim-tp", "cfg-tmode"};
-    const unsigned request_lengths[] = {10, 10, 10, 14, 14, 14, 10};
+    const char *names[] = {"version", "rate", "pps", "nav-dop", "nav-clock", "tim-tp", "cfg-tmode", "nav-sol", "nav-timeutc"};
+    const unsigned request_lengths[] = {10, 10, 10, 14, 14, 14, 10, 14, 14};
     uint8_t buf[CASIC_REQUEST_BYTES];
     for (int q = 0; q < CASIC_COUNT; q++) {
         assert(casic_query_by_name(names[q]) == (casic_query_t)q);
@@ -76,9 +78,9 @@ int main(void)
     const uint8_t msg_nack[] = {0xba, 0xce, 4, 0, 5, 0, 6, 1, 0, 0, 10, 1, 5, 0};
     assert(feed(&p, msg_ack, sizeof msg_ack, CASIC_CFG_TMODE) == CASIC_MORE);
     assert(feed(&p, msg_nack, sizeof msg_nack, CASIC_CFG_TMODE) == CASIC_MORE);
-    const unsigned lengths[] = {28, 64, 24, 40};
+    const unsigned lengths[] = {28, 64, 24, 40, 72, 24};
     for (unsigned q = CASIC_NAV_DOP; q < CASIC_COUNT; q++) {
-        uint8_t reply[74];
+        uint8_t reply[CASIC_PAYLOAD_BYTES + 10];
         unsigned len = lengths[q - CASIC_NAV_DOP];
         unsigned off = casic_oneshot(q) ? 6 : 4;
         uint8_t cls = queries[q][off], id = queries[q][off + 1];
@@ -114,5 +116,39 @@ int main(void)
     assert(response(short_tmode, 6, 6, 28) == sizeof short_tmode);
     assert(feed(&p, short_tmode, sizeof short_tmode, CASIC_CFG_TMODE) == CASIC_OK);
     assert(feed(&p, short_tmode, sizeof short_tmode, CASIC_TIM_TP) == CASIC_MORE);
+    // Exact bytes from Python struct.pack("<I3dfIf", ...) and CASIC checksum.
+    const uint8_t expected[] = {
+        0xba, 0xce, 0x28, 0, 6, 6, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x2c, 1, 0, 0, 0, 0, 0x80, 0x3f, 0x55, 1, 0x86, 0x45
+    };
+    casic_tmode_t m = {.mode = 1, .duration = 300, .limit = 1};
+    assert(casic_tmode_request(&m, buf) == sizeof expected);
+    assert(!memcmp(buf, expected, sizeof expected));
+    m = (casic_tmode_t){.mode = 2, .x = 4000000.125, .y = -1234567.25,
+                       .z = 4876543.5, .var = 0.25};
+    assert(casic_tmode_request(&m, buf) == 50);
+    assert(casic_u32(buf + 6) == 2);
+    assert(casic_r8(buf + 10) == m.x && casic_r8(buf + 18) == m.y && casic_r8(buf + 26) == m.z);
+    assert(casic_r4(buf + 34) == m.var && casic_u32(buf + 38) == 300);
+    m.var = -1;
+    assert(!casic_tmode_request(&m, buf));
+    m = (casic_tmode_t){.mode = 1, .limit = 1};
+    assert(!casic_tmode_request(&m, buf));
+    m = (casic_tmode_t){.mode = 0};
+    assert(casic_tmode_request(&m, buf) == 50);
+    assert(casic_u32(buf + 6) == 0);
+    uint8_t ack_tmode[] = {0xba, 0xce, 4, 0, 5, 1, 6, 6, 0, 0, 10, 6, 5, 1};
+    const uint8_t nack_tmode[] = {0xba, 0xce, 4, 0, 5, 0, 6, 6, 0, 0, 10, 6, 5, 0};
+    uint8_t data_tmode[50];
+    response(data_tmode, 6, 6, 40);
+    assert(feed(&p, data_tmode, sizeof data_tmode, CASIC_SET_TMODE) == CASIC_MORE);
+    assert(feed(&p, msg_ack, sizeof msg_ack, CASIC_SET_TMODE) == CASIC_MORE);
+    assert(feed(&p, ack_tmode, sizeof ack_tmode, CASIC_CFG_TMODE) == CASIC_MORE);
+    assert(feed(&p, ack_tmode, sizeof ack_tmode, CASIC_SET_TMODE) == CASIC_OK);
+    assert(feed(&p, nack_tmode, sizeof nack_tmode, CASIC_SET_TMODE) == CASIC_NACK);
+    ack_tmode[13] ^= 1;
+    assert(feed(&p, ack_tmode, sizeof ack_tmode, CASIC_SET_TMODE) == CASIC_INVALID);
     puts("FARID CASIC tests passed");
 }

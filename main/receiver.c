@@ -299,52 +299,85 @@ static void finish_block(void)
     pending.nav.tick = 0;
 }
 
-// The USB task is the sole requester. Queue value copies so a late reply
-// cannot access a caller's stack. The UART task owns framing and writes.
+// USB and HTTP share one request slot. The UART task owns framing and writes;
+// serialize callers so neither can consume the other's response. Queue value
+// copies so a late reply cannot access a caller's stack.
 typedef struct {
     casic_query_t query;
     int64_t deadline;
     bool acknowledged;
+    uint8_t frame[CASIC_REQUEST_BYTES];
+    unsigned frame_size;
 } poll_request_t;
 typedef struct {
     int64_t deadline;
     const char *error;
-    uint8_t payload[64];
+    uint8_t payload[CASIC_PAYLOAD_BYTES];
     size_t size;
 } poll_result_t;
 static QueueHandle_t requests, results;
+static SemaphoreHandle_t query_lock;
 static poll_request_t active;
 static casic_parser_t binary;
 
-const char *gnss_query(const char *name, uint8_t out[64], size_t *size)
+static const char *exchange_gnss(poll_request_t *req, uint8_t *out, size_t *size)
 {
     if (!BOARD_GNSS)
         return "no GNSS on this board";
-    casic_query_t q = casic_query_by_name(name);
-    if (q == CASIC_COUNT)
-        return "unknown GNSS query";
     if (paused)
         return "GNSS asleep";
-    poll_request_t req = {.query = q, .deadline = esp_timer_get_time() + 2 * SECOND};
-    if (xQueueSend(requests, &req, 0) != pdTRUE)
+    if (!query_lock || !requests || !results)
+        return "GNSS task unavailable";
+    if (xSemaphoreTake(query_lock, 0) != pdTRUE)
         return "GNSS busy";
-    poll_result_t result;
-    while (xQueueReceive(results, &result, pdMS_TO_TICKS(2500)) == pdTRUE) {
-        if (result.deadline != req.deadline)
-            continue;
-        if (result.error)
-            return result.error;
-        memcpy(out, result.payload, result.size);
-        *size = result.size;
-        return NULL;
+    req->deadline = esp_timer_get_time() + 2 * SECOND;
+    const char *error = "GNSS busy";
+    if (xQueueSend(requests, req, 0) == pdTRUE) {
+        poll_result_t result;
+        error = "GNSS task unavailable";
+        // One absolute deadline; stale completions cannot extend the wait.
+        int64_t until = req->deadline + 500000;
+        for (;;) {
+            int64_t remaining = until - esp_timer_get_time();
+            if (remaining <= 0 ||
+                xQueueReceive(results, &result, pdMS_TO_TICKS((remaining + 999) / 1000)) != pdTRUE)
+                break;
+            if (result.deadline != req->deadline)
+                continue;
+            error = result.error;
+            if (!error && out && size) {
+                memcpy(out, result.payload, result.size);
+                *size = result.size;
+            }
+            break;
+        }
     }
-    return "GNSS task unavailable";
+    xSemaphoreGive(query_lock);
+    return error;
+}
+
+const char *gnss_query(const char *name, uint8_t out[CASIC_PAYLOAD_BYTES], size_t *size)
+{
+    poll_request_t req = {.query = casic_query_by_name(name)};
+    req.frame_size = casic_request(req.query, req.frame);
+    if (!req.frame_size)
+        return "unknown GNSS query";
+    return exchange_gnss(&req, out, size);
+}
+
+const char *gnss_set_tmode(const casic_tmode_t *mode)
+{
+    poll_request_t req = {.query = CASIC_SET_TMODE};
+    req.frame_size = casic_tmode_request(mode, req.frame);
+    if (!req.frame_size)
+        return "invalid CFG-TMODE configuration";
+    return exchange_gnss(&req, NULL, NULL);
 }
 
 static void finish_query(const char *error)
 {
     poll_result_t result = {.deadline = active.deadline, .error = error};
-    if (!error) {
+    if (!error && active.query != CASIC_SET_TMODE) {
         result.size = binary.bytes[2];
         memcpy(result.payload, binary.bytes + 6, result.size);
     }
@@ -356,17 +389,17 @@ static void poll_gnss(bool ready, int64_t now)
 {
     if (active.deadline && now >= active.deadline) {
         binary.used = 0;
-        finish_query(active.acknowledged ? "CASIC one-shot acknowledged but no report received"
+        finish_query(active.query == CASIC_SET_TMODE ? "CFG-TMODE ACK timeout"
+                     : active.acknowledged ? "CASIC one-shot acknowledged but no report received"
                      : casic_oneshot(active.query) ? "CASIC one-shot timeout"
                      : "CASIC timeout (check gnss rate for binary support)");
     }
     if (active.deadline || xQueueReceive(requests, &active, 0) != pdTRUE)
         return;
-    uint8_t frame[CASIC_REQUEST_BYTES];
-    unsigned size = casic_request(active.query, frame);
     if (!ready || active.deadline <= now)
         finish_query("GNSS UART not ready");
-    else if (!size || uart_write_bytes(UART_NUM_1, frame, size) != (int)size)
+    else if (!active.frame_size ||
+             uart_write_bytes(UART_NUM_1, active.frame, active.frame_size) != (int)active.frame_size)
         finish_query("GNSS UART write failed");
 }
 
@@ -453,7 +486,8 @@ static void uart_task(void *arg)
                 else if (status == CASIC_ACK)
                     active.acknowledged = true; // Still waiting for the actual NAV/TIM report.
                 else if (status == CASIC_NACK)
-                    finish_query(casic_oneshot(active.query) ? "receiver rejected CASIC one-shot request"
+                    finish_query(active.query == CASIC_SET_TMODE ? "receiver rejected CFG-TMODE write"
+                                 : casic_oneshot(active.query) ? "receiver rejected CASIC one-shot request"
                                                            : "receiver rejected CASIC query");
                 else if (status == CASIC_INVALID)
                     finish_query("invalid CASIC response");
@@ -523,7 +557,8 @@ void receiver_start(void)
         return;
     requests = xQueueCreate(1, sizeof(poll_request_t));
     results = xQueueCreate(1, sizeof(poll_result_t));
-    ESP_ERROR_CHECK(requests && results ? ESP_OK : ESP_ERR_NO_MEM);
+    query_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(requests && results && query_lock ? ESP_OK : ESP_ERR_NO_MEM);
     receiver.baud = settings.baud;
     receiver.calibration = settings.calibration;
     // Preload output latches before enabling drivers to avoid a reset pulse.

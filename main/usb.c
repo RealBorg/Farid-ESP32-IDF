@@ -375,7 +375,7 @@ static void usb_task(void *arg)
             }
             ok = true;
         } else if (!strcmp(cmd, "gnss")) {
-            uint8_t buf[64];
+            uint8_t buf[CASIC_PAYLOAD_BYTES];
             size_t len = 0;
             const char *err = gnss_query(data, buf, &len);
             if (err) {
