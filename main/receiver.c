@@ -374,10 +374,19 @@ const char *gnss_set_tmode(const casic_tmode_t *mode)
     return exchange_gnss(&req, NULL, NULL);
 }
 
+const char *gnss_set_tp(const casic_tp_t *tp)
+{
+    poll_request_t req = {.query = CASIC_SET_TP};
+    req.frame_size = casic_tp_request(tp, req.frame);
+    if (!req.frame_size)
+        return "invalid CFG-TP configuration";
+    return exchange_gnss(&req, NULL, NULL);
+}
+
 static void finish_query(const char *error)
 {
     poll_result_t result = {.deadline = active.deadline, .error = error};
-    if (!error && active.query != CASIC_SET_TMODE) {
+    if (!error && !casic_is_write(active.query)) {
         result.size = binary.bytes[2];
         memcpy(result.payload, binary.bytes + 6, result.size);
     }
@@ -389,7 +398,8 @@ static void poll_gnss(bool ready, int64_t now)
 {
     if (active.deadline && now >= active.deadline) {
         binary.used = 0;
-        finish_query(active.query == CASIC_SET_TMODE ? "CFG-TMODE ACK timeout"
+        finish_query(active.query == CASIC_SET_TP ? "CFG-TP ACK timeout"
+                     : active.query == CASIC_SET_TMODE ? "CFG-TMODE ACK timeout"
                      : active.acknowledged ? "CASIC one-shot acknowledged but no report received"
                      : casic_oneshot(active.query) ? "CASIC one-shot timeout"
                      : "CASIC timeout (check gnss rate for binary support)");
@@ -486,7 +496,8 @@ static void uart_task(void *arg)
                 else if (status == CASIC_ACK)
                     active.acknowledged = true; // Still waiting for the actual NAV/TIM report.
                 else if (status == CASIC_NACK)
-                    finish_query(active.query == CASIC_SET_TMODE ? "receiver rejected CFG-TMODE write"
+                    finish_query(active.query == CASIC_SET_TP ? "receiver rejected CFG-TP write"
+                                 : active.query == CASIC_SET_TMODE ? "receiver rejected CFG-TMODE write"
                                  : casic_oneshot(active.query) ? "receiver rejected CASIC one-shot request"
                                                            : "receiver rejected CASIC query");
                 else if (status == CASIC_INVALID)

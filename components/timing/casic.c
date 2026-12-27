@@ -11,7 +11,7 @@ static const struct {
 } commands[CASIC_COUNT] = {
     [CASIC_VERSION] = {"version", 10, 4, 64},
     [CASIC_RATE] = {"rate", 6, 4, 4},
-    [CASIC_PPS] = {"pps", 6, 3, 16},
+    [CASIC_PPS] = {"pps", 6, 3, CASIC_TP_BYTES},
     [CASIC_NAV_DOP] = {"nav-dop", 1, 1, 28},
     [CASIC_NAV_CLOCK] = {"nav-clock", 1, 0x11, 64},
     [CASIC_TIM_TP] = {"tim-tp", 2, 0, 24},
@@ -21,6 +21,8 @@ static const struct {
 
 casic_query_t casic_query_by_name(const char *name)
 {
+    if (!strcmp(name, "cfg-tp"))
+        return CASIC_PPS; // Keep the existing USB name "pps".
     for (unsigned i = 0; i < CASIC_COUNT; i++)
         if (!strcmp(name, commands[i].name))
             return (casic_query_t)i;
@@ -108,6 +110,41 @@ unsigned casic_tmode_request(const casic_tmode_t *mode, uint8_t out[CASIC_REQUES
     return CASIC_TMODE_BYTES + 10;
 }
 
+unsigned casic_tp_request(const casic_tp_t *tp, uint8_t out[CASIC_REQUEST_BYTES])
+{
+    // CASIC reserves timeSource 3; other values outside 0..6 select
+    // automatically. Leave the receiver to enforce its own supported ranges.
+    if (!tp || !tp->interval || !tp->width || tp->width >= tp->interval ||
+        tp->enable > 3 || tp->polar > 1 || tp->time_ref > 1 ||
+        tp->time_source == 3 || !isfinite(tp->user_delay) ||
+        fabs(tp->user_delay) > FLT_MAX || (tp->user_delay != 0 && (float)tp->user_delay == 0))
+        return 0;
+    memset(out, 0, CASIC_TP_BYTES + 10);
+    out[0] = 0xba;
+    out[1] = 0xce;
+    out[2] = CASIC_TP_BYTES;
+    out[4] = 6;
+    out[5] = 3;
+    uint8_t *p = out + 6;
+    put32(p, tp->interval);
+    put32(p + 4, tp->width);
+    p[8] = tp->enable;
+    p[9] = tp->polar;
+    p[10] = tp->time_ref;
+    p[11] = tp->time_source;
+    put_r4(p + 12, (float)tp->user_delay);
+    uint32_t sum = 0;
+    for (unsigned i = 2; i < CASIC_TP_BYTES + 6; i += 4)
+        sum += casic_u32(out + i);
+    put32(out + CASIC_TP_BYTES + 6, sum);
+    return CASIC_TP_BYTES + 10;
+}
+
+bool casic_is_write(casic_query_t q)
+{
+    return q == CASIC_SET_TMODE || q == CASIC_SET_TP;
+}
+
 bool casic_oneshot(casic_query_t q)
 {
     return (unsigned)q < CASIC_COUNT && (commands[q].cls == 1 || commands[q].cls == 2);
@@ -153,9 +190,11 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
     if (p->used < len + 10)
         return true;
     p->used = 0;
-    bool write = q == CASIC_SET_TMODE;
-    if (write)
+    bool write = casic_is_write(q);
+    if (q == CASIC_SET_TMODE)
         q = CASIC_CFG_TMODE;
+    else if (q == CASIC_SET_TP)
+        q = CASIC_PPS;
     if ((unsigned)q >= CASIC_COUNT)
         return true;
     bool reply = !write && b[4] == commands[q].cls && b[5] == commands[q].id;

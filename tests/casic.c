@@ -150,5 +150,50 @@ int main(void)
     assert(feed(&p, nack_tmode, sizeof nack_tmode, CASIC_SET_TMODE) == CASIC_NACK);
     ack_tmode[13] ^= 1;
     assert(feed(&p, ack_tmode, sizeof ack_tmode, CASIC_SET_TMODE) == CASIC_INVALID);
+    // A real L76K configuration: 1 Hz, 100 ms, fix-only, GPS preferred.
+    const uint8_t expected_tp[] = {
+        0xba, 0xce, 0x10, 0, 6, 3,
+        0x40, 0x42, 0x0f, 0, 0xa0, 0x86, 1, 0, 3, 0, 1, 5, 0, 0, 0, 0,
+        0xf3, 0xc8, 0x17, 8
+    };
+    casic_tp_t pulse = {.interval = 1000000, .width = 100000, .enable = 3,
+                        .time_ref = 1, .time_source = 5};
+    assert(casic_query_by_name("cfg-tp") == CASIC_PPS);
+    assert(casic_tp_request(&pulse, buf) == sizeof expected_tp);
+    assert(!memcmp(buf, expected_tp, sizeof expected_tp));
+    assert(feed(&p, buf, sizeof expected_tp, CASIC_PPS) == CASIC_OK);
+    pulse.enable = 2; pulse.user_delay = -0.000000125;
+    assert(casic_tp_request(&pulse, buf) == 26);
+    assert(casic_r4(buf + 18) == (float)pulse.user_delay && buf[14] == 2);
+    for (unsigned enable = 0; enable < 4; enable++) {
+        pulse.enable = enable;
+        assert(casic_tp_request(&pulse, buf) == 26);
+    }
+    pulse.enable = 4;
+    assert(!casic_tp_request(&pulse, buf));
+    pulse.enable = 3;
+    pulse.width = pulse.interval;
+    assert(!casic_tp_request(&pulse, buf));
+    pulse.width = 0;
+    assert(!casic_tp_request(&pulse, buf));
+    pulse.width = 100000;
+    pulse.time_source = 3;
+    assert(!casic_tp_request(&pulse, buf));
+    pulse.time_source = 7; // Automatic.
+    assert(casic_tp_request(&pulse, buf) == 26);
+    const uint8_t ack_tp[] = {0xba, 0xce, 4, 0, 5, 1, 6, 3, 0, 0, 10, 3, 5, 1};
+    assert(casic_is_write(CASIC_SET_TP) && casic_is_write(CASIC_SET_TMODE) && !casic_is_write(CASIC_PPS));
+    assert(!casic_request(CASIC_SET_TP, buf));
+    assert(feed(&p, expected_tp, sizeof expected_tp, CASIC_SET_TP) == CASIC_MORE);
+    assert(feed(&p, msg_ack, sizeof msg_ack, CASIC_SET_TP) == CASIC_MORE);
+    assert(feed(&p, nack_tmode, sizeof nack_tmode, CASIC_SET_TP) == CASIC_MORE);
+    assert(feed(&p, ack_tp, sizeof ack_tp, CASIC_PPS) == CASIC_MORE);
+    assert(feed(&p, ack_tp, sizeof ack_tp, CASIC_SET_TMODE) == CASIC_MORE);
+    assert(feed(&p, ack_tp, sizeof ack_tp, CASIC_SET_TP) == CASIC_OK);
+    assert(feed(&p, nack, sizeof nack, CASIC_SET_TP) == CASIC_NACK);
+    uint8_t damaged_tp[sizeof ack_tp];
+    memcpy(damaged_tp, ack_tp, sizeof damaged_tp);
+    damaged_tp[13] ^= 1;
+    assert(feed(&p, damaged_tp, sizeof damaged_tp, CASIC_SET_TP) == CASIC_INVALID);
     puts("FARID CASIC tests passed");
 }

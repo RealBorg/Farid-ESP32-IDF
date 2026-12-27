@@ -29,12 +29,12 @@ typedef struct {
 #define HTTP_GET 0
 #define HTTP_POST 1
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
-static httpd_uri_t routes[7];
+static httpd_uri_t routes[9];
 static unsigned route_count;
 static esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t *uri)
 {
     (void)server;
-    assert(route_count < 7);
+    assert(route_count < sizeof routes / sizeof *routes);
     routes[route_count++] = *uri;
     return ESP_OK;
 }
@@ -86,6 +86,8 @@ static int httpd_req_recv(httpd_req_t *req, char *out, size_t size)
 static const char *error;
 static unsigned writes;
 static casic_tmode_t last_mode;
+static casic_tp_t last_tp;
+static unsigned tp_writes;
 static uint8_t sample[CASIC_PAYLOAD_BYTES];
 static size_t sample_size;
 const char *gnss_query(const char *name, uint8_t out[CASIC_PAYLOAD_BYTES], size_t *size)
@@ -101,6 +103,13 @@ const char *gnss_set_tmode(const casic_tmode_t *mode)
 {
     writes++;
     last_mode = *mode;
+    return error;
+}
+
+const char *gnss_set_tp(const casic_tp_t *tp)
+{
+    tp_writes++;
+    last_tp = *tp;
     return error;
 }
 
@@ -133,23 +142,30 @@ static void r8(unsigned offset, double d)
     for (unsigned i = 0; i < 8; i++)
         sample[offset + i] = bits >> (8 * i);
 }
-static void submit(const char *input, const char *status)
+static void submit_route(unsigned route, const char *input, const char *status)
 {
     httpd_req_t req = {.input = input, .content_len = strlen(input),
-                      .content_type = "application/json"};
-    assert(routes[6].method == HTTP_POST);
-    assert(routes[6].handler(&req) == ESP_OK);
+                      .content_type = "application/json", .user_ctx = routes[route].user_ctx};
+    assert(routes[route].method == HTTP_POST);
+    assert(routes[route].handler(&req) == ESP_OK);
     assert(req.json && req.no_store && !strcmp(req.status, status));
     if (!strcmp(status, "200 OK")) {
         cJSON *o = cJSON_Parse(req.response);
         assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(o, "ack")));
+        if (route == 8)
+            assert(value(o, "enable") == last_tp.enable);
         cJSON_Delete(o);
     }
+}
+static void submit(const char *input, const char *status)
+{
+    submit_route(7, input, status);
 }
 int main(void)
 {
     gnss_http_register(NULL);
-    assert(route_count == 7 && !strcmp(routes[6].uri, "/gnss/cfg-tmode"));
+    assert(route_count == 9 && !strcmp(routes[7].uri, "/gnss/cfg-tmode") &&
+           !strcmp(routes[6].uri, "/gnss/cfg-tp") && !strcmp(routes[8].uri, "/gnss/cfg-tp"));
     uint8_t frame[CASIC_REQUEST_BYTES];
     casic_tmode_t mode = {.mode = 2, .x = 1234567.25, .y = -2345678.5, .z = 3456789.75, .var = 4};
     assert(casic_tmode_request(&mode, frame) == 50);
@@ -219,11 +235,11 @@ int main(void)
     submit("{\"mode\":0}", "503 Service Unavailable");
     assert(writes == 6);
     httpd_req_t bad = {.input = "{}", .content_len = 2, .content_type = "text/plain"};
-    assert(routes[6].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "415 Unsupported Media Type"));
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "415 Unsupported Media Type"));
     bad = (httpd_req_t){.input = "{}", .content_len = 512, .content_type = "application/json"};
-    assert(routes[6].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "413 Payload Too Large"));
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "413 Payload Too Large"));
     bad = (httpd_req_t){.input = "{}", .content_len = 4, .content_type = "application/json"};
-    assert(routes[6].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "408 Request Timeout"));
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "408 Request Timeout"));
     assert(writes == 6);
     httpd_req_t get_fail = {.user_ctx = routes[0].user_ctx};
     error = NULL;
@@ -231,5 +247,63 @@ int main(void)
     assert(routes[0].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "502 Bad Gateway"));
     error = "no GNSS on this board";
     assert(routes[1].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "503 Service Unavailable"));
+    error = NULL;
+    const uint8_t tp_payload[] = {0x40, 0x42, 0x0f, 0, 0xa0, 0x86, 1, 0, 3, 0, 1, 5, 0, 0, 0, 0};
+    sample_size = sizeof tp_payload;
+    memcpy(sample, tp_payload, sample_size);
+    o = read_route(6);
+    assert(value(o, "interval") == 1000000 && value(o, "width") == 100000 &&
+           value(o, "enable") == 3 && value(o, "polar") == 0 &&
+           value(o, "timeRef") == 1 && value(o, "timeSource") == 5 &&
+           value(o, "userDelay") == 0 && !cJSON_GetObjectItem(o, "runTime"));
+    // The full response is accepted as a POST without translating keys.
+    char *roundtrip = cJSON_PrintUnformatted(o);
+    assert(roundtrip);
+    submit_route(8, roundtrip, "200 OK");
+    assert(tp_writes == 1 && last_tp.enable == 3);
+    cJSON_free(roundtrip);
+    cJSON_Delete(o);
+    r4(12, -1.25e-7f);
+    o = read_route(6);
+    assert(fabs(value(o, "userDelay") + 1.25e-7) < 1e-14);
+    cJSON_Delete(o);
+#define TP_REST "\"polar\":0,\"timeRef\":1,\"timeSource\":5,\"userDelay\":-1.25e-7}"
+    const char *valid_tp = "{\"interval\":1000000,\"width\":100000,\"enable\":2," TP_REST;
+    submit_route(8, valid_tp, "200 OK");
+    assert(tp_writes == 2 && last_tp.interval == 1000000 && last_tp.width == 100000 &&
+           last_tp.enable == 2 && last_tp.polar == 0 && last_tp.time_ref == 1 &&
+           last_tp.time_source == 5 && last_tp.user_delay == -1.25e-7);
+    const char *bad_tp[] = {
+        "{}", "{\"enable\":2}",
+        "{\"interval\":1000000,\"width\":0,\"enable\":2," TP_REST,
+        "{\"interval\":100000,\"width\":100000,\"enable\":2," TP_REST,
+        "{\"interval\":4294967296,\"width\":100000,\"enable\":2," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":4," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2.5," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"enable\":3," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":2,\"timeRef\":1,\"timeSource\":5,\"userDelay\":0}",
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":2,\"timeSource\":5,\"userDelay\":0}",
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":3,\"userDelay\":0}",
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":256,\"userDelay\":0}",
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":5,\"userDelay\":1e100}",
+        "{\"interval\":1000000,\"width\":100000,\"enable\":true," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"extra\":0," TP_REST,
+        "{\"interval\":1000000,\"width\":100000,\"enable\":2," TP_REST " trailing"
+    };
+#undef TP_REST
+    for (unsigned i = 0; i < sizeof bad_tp / sizeof *bad_tp; i++)
+        submit_route(8, bad_tp[i], "400 Bad Request");
+    assert(tp_writes == 2 && writes == 6);
+    error = "receiver rejected CFG-TP write";
+    submit_route(8, valid_tp, "502 Bad Gateway");
+    error = "CFG-TP ACK timeout";
+    submit_route(8, valid_tp, "504 Gateway Timeout");
+    error = "GNSS busy";
+    submit_route(8, valid_tp, "503 Service Unavailable");
+    assert(tp_writes == 5);
+    error = NULL;
+    sample_size = 12;
+    get_fail = (httpd_req_t){.user_ctx = routes[6].user_ctx};
+    assert(routes[6].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "502 Bad Gateway"));
     puts("FARID GNSS HTTP tests passed");
 }

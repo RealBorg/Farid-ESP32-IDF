@@ -714,7 +714,7 @@ times out. V3 has no receiver. The timing code still expects 1 Hz rising edges.
 
 ## GNSS HTTP API
 
-All six GET routes poll the receiver on demand and return the most recent
+All seven GET routes poll the receiver on demand and return the most recent
 reply, rather than a cached copy. NAV and TIM reports use the same CFG-MSG
 output-once mechanism as the USB diagnostics. Requests are serialized with
 USB traffic; another in-flight query returns a busy error rather than
@@ -722,6 +722,8 @@ consuming its response. No diagnostic enables periodic receiver output.
 
 | HTTP request | CASIC message | JSON fields |
 |---|---|---|
+| GET /gnss/cfg-tp | 06 03 | `interval`, `width`, `enable`, `polar`, `timeRef`, `timeSource`, `userDelay` |
+| POST /gnss/cfg-tp | 06 03 | Pulse configuration write; success is `{"ack":true,"enable":N}` |
 | GET /gnss/cfg-tmode | 06 06 | `mode`, `fixedPosX`, `fixedPosY`, `fixedPosZ`, `fixedPosVar`, `svinMinDur`, `svinVarLimit` |
 | POST /gnss/cfg-tmode | 06 06 | Timing mode write; success is `{"ack":true,"mode":N}` |
 | GET /gnss/nav-sol | 01 02 | `posValid`, `numSV`, `ecefX`, `ecefY`, `ecefZ`, `pAcc` |
@@ -730,7 +732,7 @@ consuming its response. No diagnostic enables periodic receiver output.
 | GET /gnss/nav-timeutc | 01 10 | `tAcc`, `valid`, UTC date/time fields |
 | GET /gnss/nav-dop | 01 01 | `pDop`, `hDop`, `vDop`, `nDop`, `eDop`, `tDop` |
 
-Reports also include receiver `runTime` in milliseconds. ECEF positions
+NAV and TIM reports also include receiver `runTime` in milliseconds. ECEF positions
 are doubles in metres; position variances (`pAcc`, `fixedPosVar`,
 `svinVarLimit`) are in m². TIM-TP `qErr` is an R4 float in seconds, and
 `tow` is an R8 double in seconds. The clock accuracy and bias fields are
@@ -744,7 +746,7 @@ Example, replacing the IP with one receiver's address:
 
 ```sh
 base=http://192.168.1.104
-for report in cfg-tmode nav-sol tim-tp nav-clock nav-timeutc nav-dop; do
+for report in cfg-tp cfg-tmode nav-sol tim-tp nav-clock nav-timeutc nav-dop; do
     curl -sS "$base/gnss/$report"
     echo
 done
@@ -764,7 +766,7 @@ curl -sS -H 'Content-Type: application/json' -d '{"mode":0}' "$base/gnss/cfg-tmo
 curl -sS "$base/gnss/cfg-tmode"
 ```
 
-POST requires an application/json object with the fields for its mode,
+CFG-TMODE POST requires an application/json object with the fields for its mode,
 a positive survey duration and variance limit or finite, nonzero-vector
 ECEF coordinates and nonnegative fixed variance. Other modes or malformed
 bodies return HTTP 400; unsupported content types return 415. The handler
@@ -777,10 +779,53 @@ of 300 s outside survey mode. No CFG-CFG save or receiver reset is sent.
 An ACK is not proof that the L76K implements stationary timing, nor that
 survey-in has finished.
 
-This is a LAN administration endpoint: the HTTP server does not
-authenticate GNSS requests. Do not expose it to untrusted networks.
-The write endpoint changes the receiver configuration, not the ESP32
-clock estimator or PPS correction algorithm.
+### PPS configuration (CFG-TP)
+
+CFG-TP is independent of CFG-TMODE and TIM-TP. GET polls the 16-byte
+configuration; POST requires all seven fields in the GET response, in
+native CASIC units:
+
+| Field | Wire type | Values |
+|---|---|---|
+| `interval` | U4 | Period in µs (positive) |
+| `width` | U4 | Pulse width in µs (positive, less than interval) |
+| `enable` | U1 | 0 off, 1 on, 2 auto-maintain, 3 valid-position only |
+| `polar` | U1 | 0 rising, 1 falling |
+| `timeRef` | U1 | 0 UTC, 1 satellite time |
+| `timeSource` | U1 | 0 GPS, 1 BDS, 2 GLN; 3 reserved; 4 BDS preferred, 5 GPS preferred, 6 GLN preferred, other codes automatic per CASIC |
+| `userDelay` | R4 | Signed delay in seconds (finite single-precision value) |
+
+The wider CASIC specification defines these codes; actual support is
+receiver/firmware dependent. An HTTP 200 confirms a checksum-verified
+ACK-ACK for 06 03, not actual PPS output or timing accuracy.
+Unknown, incomplete, duplicate, nonnumeric or out-of-range fields return
+400. Receiver rejection/timeout/unavailability use the same error status
+codes as CFG-TMODE. Partial objects are deliberately not accepted:
+read the existing configuration and modify only the desired field before
+sending the full object, preserving the other settings.
+
+```sh
+# Save the receiver's current settings locally.
+curl -fsS "$base/gnss/cfg-tp" > cfg-tp-original.json
+
+# Example: change only the pulse generation mode to auto-maintain.
+jq -c '.enable = 2' cfg-tp-original.json | \
+    curl -fsS -H 'Content-Type: application/json' --data-binary @- "$base/gnss/cfg-tp"
+curl -fsS "$base/gnss/cfg-tp"
+
+# Restore the original configuration.
+curl -fsS -H 'Content-Type: application/json' \
+    --data-binary @cfg-tp-original.json "$base/gnss/cfg-tp"
+```
+
+No CFG-CFG save or receiver reset is sent. The firmware still expects
+1 Hz rising PPS edges and a qualified 3D fix. Changing interval, polarity,
+time reference or delay can affect timekeeping; a free-running/maintained
+PPS is not necessarily accurate UTC. Neither endpoint changes the ESP32
+clock estimator, PPS qualification or correction algorithm.
+
+These are LAN administration endpoints: the HTTP server does not
+authenticate GNSS requests. Do not expose them to untrusted networks.
 
 ## Independent PPS and NMEA clocks
 

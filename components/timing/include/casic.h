@@ -5,12 +5,13 @@
 typedef enum {
     CASIC_VERSION, CASIC_RATE, CASIC_PPS, CASIC_NAV_DOP, CASIC_NAV_CLOCK, CASIC_TIM_TP,
     CASIC_CFG_TMODE, CASIC_NAV_SOL, CASIC_NAV_TIMEUTC, CASIC_COUNT,
-    CASIC_SET_TMODE // Internal write transaction, not a USB query name.
+    CASIC_SET_TMODE, CASIC_SET_TP // Internal writes, not USB query names.
 } casic_query_t;
 typedef enum { CASIC_MORE, CASIC_OK, CASIC_NACK, CASIC_INVALID, CASIC_ACK } casic_status_t;
 #define CASIC_REQUEST_BYTES 50
 #define CASIC_PAYLOAD_BYTES 72
 #define CASIC_TMODE_BYTES 40
+#define CASIC_TP_BYTES 16
 typedef struct {
     uint8_t bytes[CASIC_PAYLOAD_BYTES + 10];
     unsigned used;
@@ -18,6 +19,7 @@ typedef struct {
 
 casic_query_t casic_query_by_name(const char *name);
 bool casic_oneshot(casic_query_t query);
+bool casic_is_write(casic_query_t query);
 // Number of bytes to send (10 for a direct poll, 14 for CFG-MSG output once).
 unsigned casic_request(casic_query_t query, uint8_t out[CASIC_REQUEST_BYTES]);
 // True consumes a binary byte. Otherwise pass it to the NMEA parser.
@@ -40,3 +42,12 @@ typedef struct {
 
 // Validate and encode a complete 40-byte CFG-TMODE write, including checksum.
 unsigned casic_tmode_request(const casic_tmode_t *mode, uint8_t out[CASIC_REQUEST_BYTES]);
+
+typedef struct {
+    uint32_t interval, width;
+    uint8_t enable, polar, time_ref, time_source;
+    double user_delay;
+} casic_tp_t;
+
+// Validate and encode a complete 16-byte CFG-TP write, including checksum.
+unsigned casic_tp_request(const casic_tp_t *tp, uint8_t out[CASIC_REQUEST_BYTES]);
