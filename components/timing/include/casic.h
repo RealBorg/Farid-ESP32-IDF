@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 typedef enum {
     CASIC_VERSION, CASIC_RATE, CASIC_PPS, CASIC_NAV_DOP, CASIC_NAV_CLOCK, CASIC_TIM_TP,
@@ -33,21 +34,30 @@ uint32_t casic_u32(const uint8_t *p);
 float casic_r4(const uint8_t *p);
 double casic_r8(const uint8_t *p);
 
+// A writable configuration has one schema shared by GET and partial POST.
+// Unspecified fields are copied as raw bytes, not decoded and re-encoded.
+typedef enum { CASIC_U1, CASIC_U4, CASIC_R4, CASIC_R8 } casic_field_type_t;
 typedef struct {
-    uint32_t mode;
-    double x, y, z, var;
-    uint32_t duration;
-    double limit;
-} casic_tmode_t;
-
-// Validate and encode a complete 40-byte CFG-TMODE write, including checksum.
-unsigned casic_tmode_request(const casic_tmode_t *mode, uint8_t out[CASIC_REQUEST_BYTES]);
+    const char *name;
+    uint8_t offset;
+    casic_field_type_t type;
+    double min, max;
+} casic_field_t;
 
 typedef struct {
-    uint32_t interval, width;
-    uint8_t enable, polar, time_ref, time_source;
-    double user_delay;
-} casic_tp_t;
+    casic_query_t query, write;
+    unsigned length, count, ack_field;
+    const casic_field_t *fields;
+} casic_config_t;
 
-// Validate and encode a complete 16-byte CFG-TP write, including checksum.
-unsigned casic_tp_request(const casic_tp_t *tp, uint8_t out[CASIC_REQUEST_BYTES]);
+const casic_config_t *casic_config(casic_query_t query);
+double casic_field_value(const casic_field_t *field, const uint8_t *payload);
+// Encode a single supplied field into a patch buffer; reject invalid values.
+bool casic_config_field(const casic_config_t *cfg, unsigned index, double value,
+                       uint8_t patch[CASIC_PAYLOAD_BYTES]);
+// Overlay only the supplied fields (mask of schema indices) on a fresh block.
+bool casic_config_apply(const casic_config_t *cfg, uint8_t *payload, size_t length,
+                       const uint8_t patch[CASIC_PAYLOAD_BYTES], uint32_t mask);
+// Frame a complete, already patched block for a whitelisted CFG message.
+unsigned casic_config_request(const casic_config_t *cfg, const uint8_t *payload, size_t length,
+                              uint8_t out[CASIC_REQUEST_BYTES]);

@@ -83,34 +83,49 @@ static int httpd_req_recv(httpd_req_t *req, char *out, size_t size)
 }
 #include "../main/gnss_http.c"
 
-static const char *error;
-static unsigned writes;
-static casic_tmode_t last_mode;
-static casic_tp_t last_tp;
-static unsigned tp_writes;
+static const char *error, *write_error;
+static unsigned reads, writes;
+static casic_query_t last_query = CASIC_COUNT;
 static uint8_t sample[CASIC_PAYLOAD_BYTES];
 static size_t sample_size;
+static uint8_t tmode_current[CASIC_TMODE_BYTES], tp_current[CASIC_TP_BYTES];
+static size_t tmode_size = CASIC_TMODE_BYTES, tp_size = CASIC_TP_BYTES;
+
 const char *gnss_query(const char *name, uint8_t out[CASIC_PAYLOAD_BYTES], size_t *size)
 {
-    assert(casic_query_by_name(name) != CASIC_COUNT);
+    last_query = casic_query_by_name(name);
+    assert(last_query != CASIC_COUNT);
+    reads++;
     if (error)
         return error;
-    memcpy(out, sample, sample_size);
+    const uint8_t *p = sample;
     *size = sample_size;
+    if (last_query == CASIC_CFG_TMODE) {
+        p = tmode_current;
+        *size = tmode_size;
+    } else if (last_query == CASIC_PPS) {
+        p = tp_current;
+        *size = tp_size;
+    }
+    memcpy(out, p, *size);
     return NULL;
 }
-const char *gnss_set_tmode(const casic_tmode_t *mode)
+const char *gnss_write_config(casic_query_t query, const uint8_t *payload, size_t size)
 {
+    // Each write follows a read of the same live config block.
+    assert(last_query == query);
+    last_query = CASIC_COUNT;
     writes++;
-    last_mode = *mode;
-    return error;
-}
-
-const char *gnss_set_tp(const casic_tp_t *tp)
-{
-    tp_writes++;
-    last_tp = *tp;
-    return error;
+    if (write_error)
+        return write_error;
+    if (query == CASIC_CFG_TMODE) {
+        assert(size == sizeof tmode_current);
+        memcpy(tmode_current, payload, size);
+    } else {
+        assert(query == CASIC_PPS && size == sizeof tp_current);
+        memcpy(tp_current, payload, size);
+    }
+    return NULL;
 }
 
 static cJSON *read_route(unsigned i)
@@ -124,9 +139,9 @@ static cJSON *read_route(unsigned i)
 }
 static double value(cJSON *o, const char *key)
 {
-    double n;
-    assert(number(o, key, &n));
-    return n;
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    assert(cJSON_IsNumber(v));
+    return v->valuedouble;
 }
 static void r4(unsigned offset, float f)
 {
@@ -153,7 +168,9 @@ static void submit_route(unsigned route, const char *input, const char *status)
         cJSON *o = cJSON_Parse(req.response);
         assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(o, "ack")));
         if (route == 8)
-            assert(value(o, "enable") == last_tp.enable);
+            assert(value(o, "enable") == tp_current[8]);
+        else
+            assert(value(o, "mode") == casic_u32(tmode_current));
         cJSON_Delete(o);
     }
 }
@@ -166,25 +183,24 @@ int main(void)
     gnss_http_register(NULL);
     assert(route_count == 9 && !strcmp(routes[7].uri, "/gnss/cfg-tmode") &&
            !strcmp(routes[6].uri, "/gnss/cfg-tp") && !strcmp(routes[8].uri, "/gnss/cfg-tp"));
-    uint8_t frame[CASIC_REQUEST_BYTES];
-    casic_tmode_t mode = {.mode = 2, .x = 1234567.25, .y = -2345678.5, .z = 3456789.75, .var = 4};
-    assert(casic_tmode_request(&mode, frame) == 50);
-    sample_size = 40;
-    memcpy(sample, frame + 6, sample_size);
+    const casic_config_t *tm = casic_config(CASIC_CFG_TMODE);
+    const double values[] = {2, 1234567.25, -2345678.5, 3456789.75, 4, 600, 9};
+    uint8_t patch[CASIC_PAYLOAD_BYTES] = {0};
+    for (unsigned i = 0; i < tm->count; i++)
+        assert(casic_config_field(tm, i, values[i], patch));
+    assert(casic_config_apply(tm, tmode_current, 40, patch, 127));
     cJSON *o = read_route(0);
-    assert(value(o, "mode") == 2 && value(o, "fixedPosX") == mode.x &&
-           value(o, "fixedPosY") == mode.y && value(o, "fixedPosZ") == mode.z &&
-           value(o, "fixedPosVar") == 4 && value(o, "svinMinDur") == 300 &&
-           value(o, "svinVarLimit") == 0);
+    for (unsigned i = 0; i < tm->count; i++)
+        assert(value(o, tm->fields[i].name) == values[i]);
     cJSON_Delete(o);
     memset(sample, 0, sizeof sample);
     sample_size = 72;
     sample[4] = 7; sample[8] = 9;
-    r8(24, mode.x); r8(32, mode.y); r8(40, mode.z); r4(48, 0.125);
+    r8(24, values[1]); r8(32, values[2]); r8(40, values[3]); r4(48, 0.125);
     o = read_route(1);
     assert(value(o, "posValid") == 7 && value(o, "numSV") == 9 &&
-           value(o, "ecefX") == mode.x && value(o, "ecefY") == mode.y &&
-           value(o, "ecefZ") == mode.z && value(o, "pAcc") == 0.125);
+           value(o, "ecefX") == values[1] && value(o, "ecefY") == values[2] &&
+           value(o, "ecefZ") == values[3] && value(o, "pAcc") == 0.125);
     cJSON_Delete(o);
     memset(sample, 0, sizeof sample);
     sample_size = 24;
@@ -210,100 +226,123 @@ int main(void)
     assert(value(o, "tDop") == 0.75 && cJSON_IsNull(cJSON_GetObjectItem(o, "pDop")));
     cJSON_Delete(o);
 
-    submit("{\"mode\":1,\"svinMinDur\":300,\"svinVarLimit\":1.0}", "200 OK");
-    assert(writes == 1 && last_mode.mode == 1 && last_mode.duration == 300 && last_mode.limit == 1);
-    submit("{\"mode\":2,\"fixedPosX\":1234567.25,\"fixedPosY\":-2345678.5,"
-           "\"fixedPosZ\":3456789.75,\"fixedPosVar\":4}", "200 OK");
-    assert(writes == 2 && last_mode.mode == 2 && last_mode.y == mode.y && last_mode.var == 4);
+    // A mode-only update preserves every other byte, including both fixed
+    // coordinates and survey-in settings, regardless of the active mode.
+    uint8_t old_tm[CASIC_TMODE_BYTES];
+    memcpy(old_tm, tmode_current, sizeof old_tm);
+    unsigned nread = reads, nwrite = writes;
     submit("{\"mode\":0}", "200 OK");
-    assert(writes == 3 && last_mode.mode == 0);
-    const char *invalid[] = {"{}", "{\"mode\":3}", "{\"mode\":1.5}", "{\"mode\":0,\"mode\":0}",
-        "{\"mode\":1,\"svinMinDur\":0,\"svinVarLimit\":1}",
-        "{\"mode\":1,\"svinMinDur\":300,\"svinVarLimit\":-1}",
-        "{\"mode\":1,\"svinMinDur\":300,\"svinVarLimit\":1e100}",
-        "{\"mode\":1,\"svinMinDur\":4294967296,\"svinVarLimit\":1}",
-        "{\"mode\":2,\"fixedPosX\":1,\"fixedPosY\":2,\"fixedPosZ\":3}",
-        "{\"mode\":0} junk", "{\"mode\":0,\"other\":1}"};
-    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; i++)
-        submit(invalid[i], "400 Bad Request");
-    assert(writes == 3);
-    error = "receiver rejected CFG-TMODE write";
-    submit("{\"mode\":0}", "502 Bad Gateway");
-    error = "CFG-TMODE ACK timeout";
-    submit("{\"mode\":0}", "504 Gateway Timeout");
-    error = "GNSS busy";
-    submit("{\"mode\":0}", "503 Service Unavailable");
-    assert(writes == 6);
-    httpd_req_t bad = {.input = "{}", .content_len = 2, .content_type = "text/plain"};
-    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "415 Unsupported Media Type"));
-    bad = (httpd_req_t){.input = "{}", .content_len = 512, .content_type = "application/json"};
-    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "413 Payload Too Large"));
-    bad = (httpd_req_t){.input = "{}", .content_len = 4, .content_type = "application/json"};
-    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "408 Request Timeout"));
-    assert(writes == 6);
-    httpd_req_t get_fail = {.user_ctx = routes[0].user_ctx};
-    error = NULL;
-    sample_size = 28;
-    assert(routes[0].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "502 Bad Gateway"));
-    error = "no GNSS on this board";
-    assert(routes[1].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "503 Service Unavailable"));
-    error = NULL;
+    assert(reads == nread + 1 && writes == nwrite + 1 &&
+           casic_u32(tmode_current) == 0 && !memcmp(tmode_current + 4, old_tm + 4, 36));
+    submit("{\"svinMinDur\":300}", "200 OK");
+    assert(casic_u32(tmode_current) == 0 && casic_u32(tmode_current + 32) == 300 &&
+           !memcmp(tmode_current + 4, old_tm + 4, 28) &&
+           !memcmp(tmode_current + 36, old_tm + 36, 4));
+    submit("{\"mode\":1}", "200 OK");
+    assert(casic_u32(tmode_current) == 1 && casic_r4(tmode_current + 36) == 9);
+    submit("{\"fixedPosY\":-555.25}", "200 OK");
+    assert(casic_r8(tmode_current + 12) == -555.25 && casic_r8(tmode_current + 4) == values[1]);
+    submit("{\"mode\":2,\"fixedPosVar\":0}", "200 OK");
+    assert(casic_u32(tmode_current) == 2 && casic_r4(tmode_current + 28) == 0 &&
+           casic_u32(tmode_current + 32) == 300);
+    // Full JSON remains an accepted update, not a special replacement path.
+    o = read_route(0);
+    char *roundtrip = cJSON_PrintUnformatted(o);
+    assert(roundtrip);
+    nread = reads;
+    submit(roundtrip, "200 OK");
+    assert(reads == nread + 1);
+    cJSON_free(roundtrip);
+    cJSON_Delete(o);
+
     const uint8_t tp_payload[] = {0x40, 0x42, 0x0f, 0, 0xa0, 0x86, 1, 0, 3, 0, 1, 5, 0, 0, 0, 0};
-    sample_size = sizeof tp_payload;
-    memcpy(sample, tp_payload, sample_size);
+    memcpy(tp_current, tp_payload, sizeof tp_payload);
     o = read_route(6);
     assert(value(o, "interval") == 1000000 && value(o, "width") == 100000 &&
            value(o, "enable") == 3 && value(o, "polar") == 0 &&
            value(o, "timeRef") == 1 && value(o, "timeSource") == 5 &&
            value(o, "userDelay") == 0 && !cJSON_GetObjectItem(o, "runTime"));
-    // The full response is accepted as a POST without translating keys.
-    char *roundtrip = cJSON_PrintUnformatted(o);
-    assert(roundtrip);
-    submit_route(8, roundtrip, "200 OK");
-    assert(tp_writes == 1 && last_tp.enable == 3);
-    cJSON_free(roundtrip);
     cJSON_Delete(o);
-    r4(12, -1.25e-7f);
+
+    // Exactly the user's command: echo adds a newline and only enable is supplied.
+    nread = reads;
+    nwrite = writes;
+    submit_route(8, "{ \"enable\": 2 }\n", "200 OK");
+    assert(reads == nread + 1 && writes == nwrite + 1 &&
+           tp_current[8] == 2 && !memcmp(tp_current, tp_payload, 8) &&
+           !memcmp(tp_current + 9, tp_payload + 9, 7));
+    // Preserve a non-default signed delay and unknown existing flags verbatim.
+    submit_route(8, "{\"userDelay\":-1.25e-7,\"timeRef\":0}", "200 OK");
+    assert(casic_r4(tp_current + 12) == (float)-1.25e-7 && tp_current[10] == 0);
+    tp_current[11] = 3; // Reserved in the spec, but existing bytes are not our decision.
+    uint8_t old_tp[CASIC_TP_BYTES];
+    memcpy(old_tp, tp_current, sizeof old_tp);
+    submit_route(8, "{\"enable\":3}", "200 OK");
+    assert(tp_current[8] == 3 && !memcmp(tp_current, old_tp, 8) &&
+           !memcmp(tp_current + 9, old_tp + 9, 7));
+    submit_route(8, "{\"interval\":2000000,\"width\":200000}", "200 OK");
+    assert(casic_u32(tp_current) == 2000000 && casic_u32(tp_current + 4) == 200000);
     o = read_route(6);
     assert(fabs(value(o, "userDelay") + 1.25e-7) < 1e-14);
     cJSON_Delete(o);
-#define TP_REST "\"polar\":0,\"timeRef\":1,\"timeSource\":5,\"userDelay\":-1.25e-7}"
-    const char *valid_tp = "{\"interval\":1000000,\"width\":100000,\"enable\":2," TP_REST;
-    submit_route(8, valid_tp, "200 OK");
-    assert(tp_writes == 2 && last_tp.interval == 1000000 && last_tp.width == 100000 &&
-           last_tp.enable == 2 && last_tp.polar == 0 && last_tp.time_ref == 1 &&
-           last_tp.time_source == 5 && last_tp.user_delay == -1.25e-7);
-    const char *bad_tp[] = {
-        "{}", "{\"enable\":2}",
-        "{\"interval\":1000000,\"width\":0,\"enable\":2," TP_REST,
-        "{\"interval\":100000,\"width\":100000,\"enable\":2," TP_REST,
-        "{\"interval\":4294967296,\"width\":100000,\"enable\":2," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":4," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2.5," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"enable\":3," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":2,\"timeRef\":1,\"timeSource\":5,\"userDelay\":0}",
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":2,\"timeSource\":5,\"userDelay\":0}",
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":3,\"userDelay\":0}",
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":256,\"userDelay\":0}",
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"polar\":0,\"timeRef\":1,\"timeSource\":5,\"userDelay\":1e100}",
-        "{\"interval\":1000000,\"width\":100000,\"enable\":true," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2,\"extra\":0," TP_REST,
-        "{\"interval\":1000000,\"width\":100000,\"enable\":2," TP_REST " trailing"
-    };
-#undef TP_REST
-    for (unsigned i = 0; i < sizeof bad_tp / sizeof *bad_tp; i++)
-        submit_route(8, bad_tp[i], "400 Bad Request");
-    assert(tp_writes == 2 && writes == 6);
-    error = "receiver rejected CFG-TP write";
-    submit_route(8, valid_tp, "502 Bad Gateway");
-    error = "CFG-TP ACK timeout";
-    submit_route(8, valid_tp, "504 Gateway Timeout");
+
+    const char *invalid_tm[] = {"{}", "{\"mode\":3}", "{\"mode\":1.5}",
+        "{\"mode\":0,\"mode\":0}", "{\"svinMinDur\":4294967296}",
+        "{\"svinVarLimit\":-1}", "{\"fixedPosVar\":1e100}",
+        "{\"mode\":0} junk", "{\"mode\":0,\"other\":1}"};
+    const char *invalid_tp[] = {"{}", "{\"enable\":4}", "{\"enable\":2.5}",
+        "{\"enable\":2,\"enable\":3}", "{\"width\":0}", "{\"interval\":4294967296}",
+        "{\"polar\":2}", "{\"timeRef\":2}", "{\"timeSource\":3}", "{\"timeSource\":256}",
+        "{\"userDelay\":1e100}", "{\"enable\":true}", "{\"enable\":2,\"extra\":0}",
+        "{\"enable\":2} trailing"};
+    nread = reads; nwrite = writes;
+    for (unsigned i = 0; i < sizeof invalid_tm / sizeof *invalid_tm; i++)
+        submit(invalid_tm[i], "400 Bad Request");
+    for (unsigned i = 0; i < sizeof invalid_tp / sizeof *invalid_tp; i++)
+        submit_route(8, invalid_tp[i], "400 Bad Request");
+    assert(reads == nread && writes == nwrite);
+    // Width/period consistency needs the live configuration, but must not write.
+    submit_route(8, "{\"width\":2000000}", "400 Bad Request");
+    assert(reads == nread + 1 && writes == nwrite);
+    assert(casic_u32(tp_current + 4) == 200000);
+
+    // Failed reads, unsupported layout and failed ACKs cannot report success.
     error = "GNSS busy";
-    submit_route(8, valid_tp, "503 Service Unavailable");
-    assert(tp_writes == 5);
+    submit_route(8, "{\"enable\":2}", "503 Service Unavailable");
+    assert(writes == nwrite);
+    error = "CASIC timeout";
+    submit("{\"mode\":0}", "504 Gateway Timeout");
+    assert(writes == nwrite);
     error = NULL;
-    sample_size = 12;
+    tmode_size = 28;
+    submit("{\"mode\":0}", "502 Bad Gateway");
+    assert(writes == nwrite);
+    httpd_req_t get_fail = {.user_ctx = routes[0].user_ctx};
+    assert(routes[0].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "502 Bad Gateway"));
+    tmode_size = 40;
+    tp_size = 12;
+    submit_route(8, "{\"enable\":2}", "502 Bad Gateway");
+    assert(writes == nwrite);
     get_fail = (httpd_req_t){.user_ctx = routes[6].user_ctx};
     assert(routes[6].handler(&get_fail) == ESP_OK && !strcmp(get_fail.status, "502 Bad Gateway"));
+    tp_size = 16;
+    write_error = "receiver rejected CFG-TP write";
+    submit_route(8, "{\"enable\":2}", "502 Bad Gateway");
+    assert(tp_current[8] == 3);
+    write_error = "CFG-TMODE ACK timeout";
+    submit("{\"mode\":0}", "504 Gateway Timeout");
+    assert(writes == nwrite + 2 && casic_u32(tmode_current) == 2);
+    write_error = NULL;
+
+    httpd_req_t bad = {.input = "{}", .content_len = 2, .content_type = "text/plain",
+                      .user_ctx = routes[7].user_ctx};
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "415 Unsupported Media Type"));
+    bad = (httpd_req_t){.input = "{}", .content_len = 512, .content_type = "application/json",
+                       .user_ctx = routes[7].user_ctx};
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "413 Payload Too Large"));
+    bad = (httpd_req_t){.input = "{}", .content_len = 4, .content_type = "application/json",
+                       .user_ctx = routes[7].user_ctx};
+    assert(routes[7].handler(&bad) == ESP_FAIL && !strcmp(bad.status, "408 Request Timeout"));
+    assert(writes == nwrite + 2);
     puts("FARID GNSS HTTP tests passed");
 }

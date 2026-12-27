@@ -10,10 +10,11 @@
 // particular, the CASIC revisions disagree about the scaling of tAcc.
 static cJSON *decode(casic_query_t query, const uint8_t *p, size_t size)
 {
+    const casic_config_t *cfg = casic_config(query);
     size_t expected;
-    switch (query) {
-    case CASIC_CFG_TMODE: expected = CASIC_TMODE_BYTES; break;
-    case CASIC_PPS: expected = CASIC_TP_BYTES; break;
+    if (cfg)
+        expected = cfg->length;
+    else switch (query) {
     case CASIC_NAV_SOL: expected = 72; break;
     case CASIC_TIM_TP: expected = 24; break;
     case CASIC_NAV_CLOCK: expected = 64; break;
@@ -32,27 +33,13 @@ static cJSON *decode(casic_query_t query, const uint8_t *p, size_t size)
                           : cJSON_AddNullToObject(o, key))) \
         goto failed; \
 } while (0)
-    if (query != CASIC_CFG_TMODE && query != CASIC_PPS)
-        NUM("runTime", casic_u32(p));
+    if (cfg) {
+        for (unsigned i = 0; i < cfg->count; i++)
+            NUM(cfg->fields[i].name, casic_field_value(&cfg->fields[i], p));
+        return o;
+    }
+    NUM("runTime", casic_u32(p));
     switch (query) {
-    case CASIC_CFG_TMODE:
-        NUM("mode", casic_u32(p));
-        NUM("fixedPosX", casic_r8(p + 4));
-        NUM("fixedPosY", casic_r8(p + 12));
-        NUM("fixedPosZ", casic_r8(p + 20));
-        NUM("fixedPosVar", casic_r4(p + 28));
-        NUM("svinMinDur", casic_u32(p + 32));
-        NUM("svinVarLimit", casic_r4(p + 36));
-        break;
-    case CASIC_PPS:
-        NUM("interval", casic_u32(p));
-        NUM("width", casic_u32(p + 4));
-        NUM("enable", p[8]);
-        NUM("polar", p[9]);
-        NUM("timeRef", p[10]);
-        NUM("timeSource", p[11]);
-        NUM("userDelay", casic_r4(p + 12));
-        break;
     case CASIC_NAV_SOL:
         NUM("posValid", p[4]);
         NUM("numSV", p[8]);
@@ -145,109 +132,47 @@ static esp_err_t get(httpd_req_t *req)
     const char *err = gnss_query(name, data, &size);
     if (err)
         return receiver_error(req, err);
-    if (!strcmp(name, "cfg-tmode") && size != CASIC_TMODE_BYTES)
-        return json_error(req, "502 Bad Gateway", "unsupported CFG-TMODE payload length");
-    if (!strcmp(name, "cfg-tp") && size != CASIC_TP_BYTES)
-        return json_error(req, "502 Bad Gateway", "unsupported CFG-TP payload length");
-    return json_response(req, "200 OK", decode(casic_query_by_name(name), data, size));
+    casic_query_t query = casic_query_by_name(name);
+    const casic_config_t *cfg = casic_config(query);
+    if (cfg && size != cfg->length)
+        return json_error(req, "502 Bad Gateway", "unsupported CASIC configuration payload length");
+    return json_response(req, "200 OK", decode(query, data, size));
 }
 
-static bool number(const cJSON *o, const char *key, double *out)
+// Shared PATCH-style JSON body for every writable config register.
+static uint32_t parse_patch(const casic_config_t *cfg, const char *body, size_t length,
+                            uint8_t patch[CASIC_PAYLOAD_BYTES])
 {
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
-    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble))
-        return false;
-    *out = v->valuedouble;
-    return true;
-}
-
-// A mask of present keys, or zero for duplicate/unknown fields.
-static unsigned object_fields(const cJSON *o, const char *const *keys, unsigned count)
-{
-    unsigned fields = 0;
-    const cJSON *v;
-    cJSON_ArrayForEach(v, o) {
-        unsigned i;
-        for (i = 0; i < count; i++)
-            if (!strcmp(v->string, keys[i]))
+    if (cfg->count > 32 || memchr(body, 0, length))
+        return 0;
+    cJSON *o = cJSON_ParseWithLengthOpts(body, length + 1, NULL, true);
+    uint32_t mask = 0;
+    if (cJSON_IsObject(o)) {
+        const cJSON *v;
+        cJSON_ArrayForEach(v, o) {
+            unsigned i;
+            for (i = 0; i < cfg->count; i++)
+                if (!strcmp(v->string, cfg->fields[i].name))
+                    break;
+            if (i == cfg->count || (mask & (1U << i)) || !cJSON_IsNumber(v) ||
+                !casic_config_field(cfg, i, v->valuedouble, patch)) {
+                mask = 0;
                 break;
-        if (i == count || (fields & (1U << i)))
-            return 0;
-        fields |= 1U << i;
-    }
-    return fields;
-}
-
-static bool parse_mode(const char *body, size_t length, casic_tmode_t *out)
-{
-    // Reject embedded NULs, trailing data, duplicate and unexpected fields.
-    if (memchr(body, 0, length))
-        return false;
-    cJSON *o = cJSON_ParseWithLengthOpts(body, length + 1, NULL, true);
-    double mode, duration;
-    bool ok = cJSON_IsObject(o) && number(o, "mode", &mode) &&
-              mode >= 0 && mode <= 2 && floor(mode) == mode;
-    if (!ok)
-        goto done;
-    *out = (casic_tmode_t){.mode = (uint32_t)mode};
-    const char *const keys[] = {"mode", "svinMinDur", "svinVarLimit",
-                               "fixedPosX", "fixedPosY", "fixedPosZ", "fixedPosVar"};
-    unsigned fields = object_fields(o, keys, sizeof keys / sizeof *keys);
-    switch (out->mode) {
-    case 0:
-        ok = fields == 1;
-        break;
-    case 1:
-        ok = fields == 7 && number(o, "svinMinDur", &duration) &&
-             duration >= 1 && duration <= UINT32_MAX && floor(duration) == duration &&
-             number(o, "svinVarLimit", &out->limit);
-        if (ok)
-            out->duration = (uint32_t)duration;
-        break;
-    case 2:
-        ok = fields == 121 && number(o, "fixedPosX", &out->x) &&
-             number(o, "fixedPosY", &out->y) && number(o, "fixedPosZ", &out->z) &&
-             number(o, "fixedPosVar", &out->var);
-        break;
-    }
-    // Reuse the wire encoder's validation, including float representability.
-    uint8_t frame[CASIC_REQUEST_BYTES];
-    ok = ok && casic_tmode_request(out, frame) != 0;
-done:
-    cJSON_Delete(o);
-    return ok;
-}
-
-static bool parse_tp(const char *body, size_t length, casic_tp_t *out)
-{
-    if (memchr(body, 0, length))
-        return false;
-    cJSON *o = cJSON_ParseWithLengthOpts(body, length + 1, NULL, true);
-    const char *const keys[] = {"interval", "width", "enable", "polar",
-                               "timeRef", "timeSource", "userDelay"};
-    const double maxima[] = {UINT32_MAX, UINT32_MAX, 3, 1, 1, UINT8_MAX};
-    double v[7];
-    bool ok = cJSON_IsObject(o) && object_fields(o, keys, 7) == 127;
-    for (unsigned i = 0; ok && i < 7; i++) {
-        ok = number(o, keys[i], &v[i]);
-        if (ok && i < 6)
-            ok = v[i] >= 0 && v[i] <= maxima[i] && floor(v[i]) == v[i];
-    }
-    if (ok) {
-        *out = (casic_tp_t){.interval = (uint32_t)v[0], .width = (uint32_t)v[1],
-                            .enable = (uint8_t)v[2], .polar = (uint8_t)v[3],
-                            .time_ref = (uint8_t)v[4], .time_source = (uint8_t)v[5],
-                            .user_delay = v[6]};
-        uint8_t frame[CASIC_REQUEST_BYTES];
-        ok = casic_tp_request(out, frame) != 0;
+            }
+            mask |= 1U << i;
+        }
     }
     cJSON_Delete(o);
-    return ok;
+    return mask;
 }
 
 static esp_err_t post(httpd_req_t *req)
 {
-    bool tp = req->user_ctx && !strcmp(req->user_ctx, "cfg-tp");
+    const char *name = req->user_ctx;
+    casic_query_t query = casic_query_by_name(name);
+    const casic_config_t *cfg = casic_config(query);
+    if (!cfg)
+        return httpd_resp_send_500(req);
     char body[512], type[64];
     // Require a JSON content type rather than accepting cross-origin HTML forms.
     // Close the connection on an unread/partial body.
@@ -259,7 +184,7 @@ static esp_err_t post(httpd_req_t *req)
     }
     if (req->content_len >= sizeof body) {
         json_error(req, "413 Payload Too Large",
-                   tp ? "CFG-TP JSON body too large" : "CFG-TMODE JSON body too large");
+                   "GNSS configuration JSON body too large");
         return ESP_FAIL;
     }
     size_t used = 0;
@@ -267,34 +192,34 @@ static esp_err_t post(httpd_req_t *req)
         int n = httpd_req_recv(req, body + used, req->content_len - used);
         if (n <= 0) {
             json_error(req, n == HTTPD_SOCK_ERR_TIMEOUT ? "408 Request Timeout" : "400 Bad Request",
-                       tp ? "incomplete CFG-TP JSON body" : "incomplete CFG-TMODE JSON body");
+                       "incomplete GNSS configuration JSON body");
             return ESP_FAIL;
         }
         used += n;
     }
     body[used] = 0;
-    const char *err;
-    const char *key;
-    unsigned selected;
-    if (tp) {
-        casic_tp_t config;
-        if (!parse_tp(body, used, &config))
-            return json_error(req, "400 Bad Request", "invalid CFG-TP JSON or pulse parameters");
-        err = gnss_set_tp(&config);
-        key = "enable";
-        selected = config.enable;
-    } else {
-        casic_tmode_t mode;
-        if (!parse_mode(body, used, &mode))
-            return json_error(req, "400 Bad Request", "invalid CFG-TMODE JSON or mode parameters");
-        err = gnss_set_tmode(&mode);
-        key = "mode";
-        selected = mode.mode;
-    }
+    uint8_t patch[CASIC_PAYLOAD_BYTES] = {0}, data[CASIC_PAYLOAD_BYTES];
+    uint32_t mask = parse_patch(cfg, body, used, patch);
+    if (!mask)
+        return json_error(req, "400 Bad Request", "invalid GNSS configuration fields");
+
+    // Read the live config even when every field was supplied. The receiver
+    // owns the block; only the bytes corresponding to supplied keys change.
+    size_t size = 0;
+    const char *err = gnss_query(name, data, &size);
     if (err)
         return receiver_error(req, err);
+    if (size != cfg->length)
+        return json_error(req, "502 Bad Gateway", "unsupported CASIC configuration payload length");
+    if (!casic_config_apply(cfg, data, size, patch, mask))
+        return json_error(req, "400 Bad Request", "invalid GNSS configuration parameters");
+    err = gnss_write_config(query, data, size);
+    if (err)
+        return receiver_error(req, err);
+    const casic_field_t *ack = &cfg->fields[cfg->ack_field];
     cJSON *o = cJSON_CreateObject();
-    if (!o || !cJSON_AddBoolToObject(o, "ack", true) || !cJSON_AddNumberToObject(o, key, selected)) {
+    if (!o || !cJSON_AddBoolToObject(o, "ack", true) ||
+        !cJSON_AddNumberToObject(o, ack->name, casic_field_value(ack, data))) {
         cJSON_Delete(o);
         return httpd_resp_send_500(req);
     }
@@ -316,9 +241,12 @@ void gnss_http_register(httpd_handle_t http)
                            .user_ctx = (void *)routes[i].name};
         ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
     }
-    httpd_uri_t uri = {.uri = "/gnss/cfg-tmode", .method = HTTP_POST, .handler = post};
-    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
-    uri = (httpd_uri_t){.uri = "/gnss/cfg-tp", .method = HTTP_POST, .handler = post,
-                        .user_ctx = "cfg-tp"};
-    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
+    // Every registered configuration with a writable schema gets the same
+    // partial-update handler. No command-specific JSON write path is needed.
+    for (unsigned i = 0; i < sizeof routes / sizeof *routes; i++)
+        if (casic_config(casic_query_by_name(routes[i].name))) {
+            httpd_uri_t uri = {.uri = routes[i].uri, .method = HTTP_POST, .handler = post,
+                               .user_ctx = (void *)routes[i].name};
+            ESP_ERROR_CHECK(httpd_register_uri_handler(http, &uri));
+        }
 }

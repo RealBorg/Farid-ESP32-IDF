@@ -123,22 +123,36 @@ int main(void)
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0x2c, 1, 0, 0, 0, 0, 0x80, 0x3f, 0x55, 1, 0x86, 0x45
     };
-    casic_tmode_t m = {.mode = 1, .duration = 300, .limit = 1};
-    assert(casic_tmode_request(&m, buf) == sizeof expected);
+    const casic_config_t *tm = casic_config(CASIC_CFG_TMODE);
+    assert(tm && tm->length == 40 && tm->write == CASIC_SET_TMODE);
+    uint8_t block[CASIC_PAYLOAD_BYTES] = {0}, patch[CASIC_PAYLOAD_BYTES] = {0};
+    assert(casic_config_field(tm, 0, 1, patch));
+    assert(casic_config_field(tm, 5, 300, patch));
+    assert(casic_config_field(tm, 6, 1, patch));
+    assert(casic_config_apply(tm, block, 40, patch, 0x61));
+    assert(casic_config_request(tm, block, 40, buf) == sizeof expected);
     assert(!memcmp(buf, expected, sizeof expected));
-    m = (casic_tmode_t){.mode = 2, .x = 4000000.125, .y = -1234567.25,
-                       .z = 4876543.5, .var = 0.25};
-    assert(casic_tmode_request(&m, buf) == 50);
-    assert(casic_u32(buf + 6) == 2);
-    assert(casic_r8(buf + 10) == m.x && casic_r8(buf + 18) == m.y && casic_r8(buf + 26) == m.z);
-    assert(casic_r4(buf + 34) == m.var && casic_u32(buf + 38) == 300);
-    m.var = -1;
-    assert(!casic_tmode_request(&m, buf));
-    m = (casic_tmode_t){.mode = 1, .limit = 1};
-    assert(!casic_tmode_request(&m, buf));
-    m = (casic_tmode_t){.mode = 0};
-    assert(casic_tmode_request(&m, buf) == 50);
-    assert(casic_u32(buf + 6) == 0);
+    // Set fixed coordinates independently of mode. Preserve survey settings.
+    assert(casic_config_field(tm, 1, 4000000.125, patch));
+    assert(casic_config_field(tm, 2, -1234567.25, patch));
+    assert(casic_config_field(tm, 3, 4876543.5, patch));
+    assert(casic_config_field(tm, 4, 0.25, patch));
+    assert(casic_config_apply(tm, block, 40, patch, 0x1e));
+    assert(casic_config_request(tm, block, 40, buf) == 50);
+    assert(casic_u32(buf + 6) == 1);
+    assert(casic_r8(buf + 10) == 4000000.125 && casic_r8(buf + 18) == -1234567.25 &&
+           casic_r8(buf + 26) == 4876543.5);
+    assert(casic_r4(buf + 34) == 0.25 && casic_u32(buf + 38) == 300 &&
+           casic_r4(buf + 42) == 1);
+    uint8_t before[CASIC_PAYLOAD_BYTES];
+    memcpy(before, block, 40);
+    assert(casic_config_field(tm, 0, 0, patch));
+    assert(casic_config_apply(tm, block, 40, patch, 1));
+    assert(casic_u32(block) == 0 && !memcmp(block + 4, before + 4, 36));
+    assert(!casic_config_field(tm, 4, -1, patch));
+    assert(!casic_config_field(tm, 0, 3, patch));
+    assert(!casic_config_apply(tm, block, 28, patch, 1));
+    assert(!casic_config_request(tm, block, 28, buf));
     uint8_t ack_tmode[] = {0xba, 0xce, 4, 0, 5, 1, 6, 6, 0, 0, 10, 6, 5, 1};
     const uint8_t nack_tmode[] = {0xba, 0xce, 4, 0, 5, 0, 6, 6, 0, 0, 10, 6, 5, 0};
     uint8_t data_tmode[50];
@@ -156,31 +170,38 @@ int main(void)
         0x40, 0x42, 0x0f, 0, 0xa0, 0x86, 1, 0, 3, 0, 1, 5, 0, 0, 0, 0,
         0xf3, 0xc8, 0x17, 8
     };
-    casic_tp_t pulse = {.interval = 1000000, .width = 100000, .enable = 3,
-                        .time_ref = 1, .time_source = 5};
+    const casic_config_t *tp_cfg = casic_config(CASIC_PPS);
+    assert(tp_cfg && tp_cfg->length == 16 && tp_cfg->write == CASIC_SET_TP);
     assert(casic_query_by_name("cfg-tp") == CASIC_PPS);
-    assert(casic_tp_request(&pulse, buf) == sizeof expected_tp);
+    memcpy(block, expected_tp + 6, 16);
+    assert(casic_config_request(tp_cfg, block, 16, buf) == sizeof expected_tp);
     assert(!memcmp(buf, expected_tp, sizeof expected_tp));
     assert(feed(&p, buf, sizeof expected_tp, CASIC_PPS) == CASIC_OK);
-    pulse.enable = 2; pulse.user_delay = -0.000000125;
-    assert(casic_tp_request(&pulse, buf) == 26);
-    assert(casic_r4(buf + 18) == (float)pulse.user_delay && buf[14] == 2);
-    for (unsigned enable = 0; enable < 4; enable++) {
-        pulse.enable = enable;
-        assert(casic_tp_request(&pulse, buf) == 26);
-    }
-    pulse.enable = 4;
-    assert(!casic_tp_request(&pulse, buf));
-    pulse.enable = 3;
-    pulse.width = pulse.interval;
-    assert(!casic_tp_request(&pulse, buf));
-    pulse.width = 0;
-    assert(!casic_tp_request(&pulse, buf));
-    pulse.width = 100000;
-    pulse.time_source = 3;
-    assert(!casic_tp_request(&pulse, buf));
-    pulse.time_source = 7; // Automatic.
-    assert(casic_tp_request(&pulse, buf) == 26);
+    // Single-field change affects exactly one wire byte, not the other settings.
+    assert(casic_config_field(tp_cfg, 2, 2, patch));
+    assert(casic_config_apply(tp_cfg, block, 16, patch, 1U << 2));
+    assert(block[8] == 2 && !memcmp(block, expected_tp + 6, 8) &&
+           !memcmp(block + 9, expected_tp + 15, 7));
+    assert(casic_config_request(tp_cfg, block, 16, buf) == 26);
+    assert(feed(&p, buf, 26, CASIC_PPS) == CASIC_OK);
+    assert(casic_config_field(tp_cfg, 6, -0.000000125, patch));
+    assert(casic_config_apply(tp_cfg, block, 16, patch, 1U << 6));
+    assert(casic_r4(block + 12) == (float)-0.000000125);
+    for (unsigned enable = 0; enable < 4; enable++)
+        assert(casic_config_field(tp_cfg, 2, enable, patch));
+    assert(!casic_config_field(tp_cfg, 2, 4, patch));
+    assert(!casic_config_field(tp_cfg, 2, 2.5, patch));
+    assert(!casic_config_field(tp_cfg, 1, 0, patch));
+    assert(casic_config_field(tp_cfg, 1, 1000000, patch));
+    assert(!casic_config_apply(tp_cfg, block, 16, patch, 1U << 1));
+    assert(!casic_config_field(tp_cfg, 5, 3, patch));
+    assert(casic_config_field(tp_cfg, 5, 7, patch));
+    // Existing unknown/reserved code is not overwritten or revalidated.
+    block[11] = 3;
+    assert(casic_config_field(tp_cfg, 2, 3, patch));
+    memcpy(before, block, 16);
+    assert(casic_config_apply(tp_cfg, block, 16, patch, 1U << 2));
+    assert(block[8] == 3 && !memcmp(block, before, 8) && !memcmp(block + 9, before + 9, 7));
     const uint8_t ack_tp[] = {0xba, 0xce, 4, 0, 5, 1, 6, 3, 0, 0, 10, 3, 5, 1};
     assert(casic_is_write(CASIC_SET_TP) && casic_is_write(CASIC_SET_TMODE) && !casic_is_write(CASIC_PPS));
     assert(!casic_request(CASIC_SET_TP, buf));

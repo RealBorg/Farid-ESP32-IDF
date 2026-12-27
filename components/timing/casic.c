@@ -76,73 +76,135 @@ static void put_r8(uint8_t *p, double value)
     put32(p + 4, bits >> 32);
 }
 
-unsigned casic_tmode_request(const casic_tmode_t *mode, uint8_t out[CASIC_REQUEST_BYTES])
+static const casic_field_t tp_fields[] = {
+    {"interval",   0, CASIC_U4, 1, UINT32_MAX},
+    {"width",      4, CASIC_U4, 1, UINT32_MAX},
+    {"enable",     8, CASIC_U1, 0, 3},
+    {"polar",      9, CASIC_U1, 0, 1},
+    {"timeRef",   10, CASIC_U1, 0, 1},
+    {"timeSource",11, CASIC_U1, 0, UINT8_MAX},
+    {"userDelay", 12, CASIC_R4, -FLT_MAX, FLT_MAX},
+};
+
+static const casic_field_t tmode_fields[] = {
+    {"mode",          0, CASIC_U4, 0, 2},
+    {"fixedPosX",     4, CASIC_R8, -DBL_MAX, DBL_MAX},
+    {"fixedPosY",    12, CASIC_R8, -DBL_MAX, DBL_MAX},
+    {"fixedPosZ",    20, CASIC_R8, -DBL_MAX, DBL_MAX},
+    {"fixedPosVar",  28, CASIC_R4, 0, FLT_MAX},
+    {"svinMinDur",   32, CASIC_U4, 0, UINT32_MAX},
+    {"svinVarLimit", 36, CASIC_R4, 0, FLT_MAX},
+};
+
+static const casic_config_t configs[] = {
+    {CASIC_PPS, CASIC_SET_TP, CASIC_TP_BYTES, sizeof tp_fields / sizeof *tp_fields, 2, tp_fields},
+    {CASIC_CFG_TMODE, CASIC_SET_TMODE, CASIC_TMODE_BYTES,
+     sizeof tmode_fields / sizeof *tmode_fields, 0, tmode_fields},
+};
+
+const casic_config_t *casic_config(casic_query_t q)
 {
-    if (!mode || mode->mode > 2 ||
-        (mode->mode == 1 && (!mode->duration || !isfinite(mode->limit) ||
-                            mode->limit <= 0 || mode->limit > FLT_MAX || (float)mode->limit == 0)) ||
-        (mode->mode == 2 && (!isfinite(mode->x) || !isfinite(mode->y) || !isfinite(mode->z) ||
-                            (mode->x == 0 && mode->y == 0 && mode->z == 0) ||
-                            !isfinite(mode->var) || mode->var < 0 || mode->var > FLT_MAX ||
-                            (mode->var > 0 && (float)mode->var == 0))))
-        return 0;
-    memset(out, 0, CASIC_TMODE_BYTES + 10);
-    out[0] = 0xba;
-    out[1] = 0xce;
-    out[2] = CASIC_TMODE_BYTES;
-    out[4] = 6;
-    out[5] = 6;
-    uint8_t *p = out + 6;
-    put32(p, mode->mode);
-    if (mode->mode == 2) {
-        put_r8(p + 4, mode->x);
-        put_r8(p + 12, mode->y);
-        put_r8(p + 20, mode->z);
-        put_r4(p + 28, (float)mode->var);
-    }
-    put32(p + 32, mode->mode == 1 ? mode->duration : 300);
-    if (mode->mode == 1)
-        put_r4(p + 36, (float)mode->limit);
-    uint32_t sum = 0;
-    for (unsigned i = 2; i < CASIC_TMODE_BYTES + 6; i += 4)
-        sum += casic_u32(out + i);
-    put32(out + CASIC_TMODE_BYTES + 6, sum);
-    return CASIC_TMODE_BYTES + 10;
+    for (unsigned i = 0; i < sizeof configs / sizeof *configs; i++)
+        if (q == configs[i].query || q == configs[i].write)
+            return &configs[i];
+    return NULL;
 }
 
-unsigned casic_tp_request(const casic_tp_t *tp, uint8_t out[CASIC_REQUEST_BYTES])
+static unsigned field_size(casic_field_type_t type)
 {
-    // CASIC reserves timeSource 3; other values outside 0..6 select
-    // automatically. Leave the receiver to enforce its own supported ranges.
-    if (!tp || !tp->interval || !tp->width || tp->width >= tp->interval ||
-        tp->enable > 3 || tp->polar > 1 || tp->time_ref > 1 ||
-        tp->time_source == 3 || !isfinite(tp->user_delay) ||
-        fabs(tp->user_delay) > FLT_MAX || (tp->user_delay != 0 && (float)tp->user_delay == 0))
+    return type == CASIC_U1 ? 1 : type == CASIC_R8 ? 8 : 4;
+}
+
+double casic_field_value(const casic_field_t *f, const uint8_t *payload)
+{
+    const uint8_t *p = payload + f->offset;
+    switch (f->type) {
+    case CASIC_U1: return p[0];
+    case CASIC_U4: return casic_u32(p);
+    case CASIC_R4: return casic_r4(p);
+    case CASIC_R8: return casic_r8(p);
+    }
+    return NAN;
+}
+
+bool casic_config_field(const casic_config_t *cfg, unsigned index, double value,
+                       uint8_t patch[CASIC_PAYLOAD_BYTES])
+{
+    if (!cfg || index >= cfg->count)
+        return false;
+    const casic_field_t *f = &cfg->fields[index];
+    if (!isfinite(value) || value < f->min || value > f->max)
+        return false;
+    if (cfg->query == CASIC_PPS && f->offset == 11 && value == 3)
+        return false; // Reserved timeSource, but leave existing values untouched.
+    uint8_t *p = patch + f->offset;
+    switch (f->type) {
+    case CASIC_U1:
+    case CASIC_U4:
+        // Check integrality before conversion, with the wire range bounded above.
+        if (value != (uint32_t)value)
+            return false;
+        if (f->type == CASIC_U1)
+            p[0] = (uint8_t)value;
+        else
+            put32(p, (uint32_t)value);
+        return true;
+    case CASIC_R4:
+        if (value != 0 && (float)value == 0)
+            return false;
+        put_r4(p, (float)value);
+        return true;
+    case CASIC_R8:
+        put_r8(p, value);
+        return true;
+    }
+    return false;
+}
+
+bool casic_config_apply(const casic_config_t *cfg, uint8_t *payload, size_t length,
+                       const uint8_t patch[CASIC_PAYLOAD_BYTES], uint32_t mask)
+{
+    if (!cfg || length != cfg->length || !mask || cfg->count > 32 ||
+        (cfg->count < 32 && (mask >> cfg->count)))
+        return false;
+    for (unsigned i = 0; i < cfg->count; i++)
+        if (mask & (1U << i)) {
+            const casic_field_t *f = &cfg->fields[i];
+            memcpy(payload + f->offset, patch + f->offset, field_size(f->type));
+        }
+    // Validate related pulse fields only when one of them was changed.
+    // Other settings, including an inactive timing mode's data, are untouched.
+    if (cfg->query == CASIC_PPS && (mask & 3)) {
+        uint32_t interval = casic_u32(payload), width = casic_u32(payload + 4);
+        if (!width || width >= interval)
+            return false;
+    }
+    return true;
+}
+
+unsigned casic_config_request(const casic_config_t *cfg, const uint8_t *payload, size_t length,
+                              uint8_t out[CASIC_REQUEST_BYTES])
+{
+    if (!cfg || length != cfg->length || length + 10 > CASIC_REQUEST_BYTES)
         return 0;
-    memset(out, 0, CASIC_TP_BYTES + 10);
     out[0] = 0xba;
     out[1] = 0xce;
-    out[2] = CASIC_TP_BYTES;
-    out[4] = 6;
-    out[5] = 3;
-    uint8_t *p = out + 6;
-    put32(p, tp->interval);
-    put32(p + 4, tp->width);
-    p[8] = tp->enable;
-    p[9] = tp->polar;
-    p[10] = tp->time_ref;
-    p[11] = tp->time_source;
-    put_r4(p + 12, (float)tp->user_delay);
+    out[2] = length;
+    out[3] = 0;
+    out[4] = commands[cfg->query].cls;
+    out[5] = commands[cfg->query].id;
+    memcpy(out + 6, payload, length);
     uint32_t sum = 0;
-    for (unsigned i = 2; i < CASIC_TP_BYTES + 6; i += 4)
+    for (unsigned i = 2; i < length + 6; i += 4)
         sum += casic_u32(out + i);
-    put32(out + CASIC_TP_BYTES + 6, sum);
-    return CASIC_TP_BYTES + 10;
+    put32(out + length + 6, sum);
+    return length + 10;
 }
 
 bool casic_is_write(casic_query_t q)
 {
-    return q == CASIC_SET_TMODE || q == CASIC_SET_TP;
+    const casic_config_t *cfg = casic_config(q);
+    return cfg && q == cfg->write;
 }
 
 bool casic_oneshot(casic_query_t q)
@@ -191,10 +253,8 @@ bool casic_feed(casic_parser_t *p, uint8_t byte, casic_query_t q, casic_status_t
         return true;
     p->used = 0;
     bool write = casic_is_write(q);
-    if (q == CASIC_SET_TMODE)
-        q = CASIC_CFG_TMODE;
-    else if (q == CASIC_SET_TP)
-        q = CASIC_PPS;
+    if (write)
+        q = casic_config(q)->query;
     if ((unsigned)q >= CASIC_COUNT)
         return true;
     bool reply = !write && b[4] == commands[q].cls && b[5] == commands[q].id;

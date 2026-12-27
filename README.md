@@ -766,24 +766,30 @@ curl -sS -H 'Content-Type: application/json' -d '{"mode":0}' "$base/gnss/cfg-tmo
 curl -sS "$base/gnss/cfg-tmode"
 ```
 
-CFG-TMODE POST requires an application/json object with the fields for its mode,
-a positive survey duration and variance limit or finite, nonzero-vector
-ECEF coordinates and nonnegative fixed variance. Other modes or malformed
-bodies return HTTP 400; unsupported content types return 415. The handler
-sends the detailed 40-byte CFG-TMODE layout and only reports success after
-a checksum-verified ACK-ACK for 06 06. NACK/invalid responses return 502,
-timeout returns 504, and a busy, asleep or unavailable receiver (including
-V3, which lacks GNSS) returns 503. Poll again to inspect the effective mode.
-Unused fixed/survey fields are zeroed, with the default survey duration
-of 300 s outside survey mode. No CFG-CFG save or receiver reset is sent.
-An ACK is not proof that the L76K implements stationary timing, nor that
-survey-in has finished.
+All writable GNSS configuration endpoints accept a nonempty JSON object
+containing **only the fields to change** (or all fields if desired).
+The server validates supplied fields, reads the current receiver block,
+overlays the supplied values and writes the modified block, preserving
+every unspecified byte. Selecting a different timing mode does not erase
+stored fixed coordinates or survey settings. Mode 0, 1 or 2 and their
+parameters may be changed independently. No extra lock spans the read and
+write; the existing UART transaction handling remains unchanged.
+
+CFG-TMODE uses the detailed 40-byte layout. The server requires a
+checksum-verified ACK-ACK matching the write. Invalid JSON, unknown,
+duplicate or out-of-range fields return HTTP 400; unsupported content
+types return 415. NACK, invalid response or unsupported payload length
+returns 502, timeout returns 504, and a busy, asleep or unavailable
+receiver (including V3, which lacks GNSS) returns 503.
+A failed read prevents any write. Poll again to inspect the effective
+configuration. An ACK is not proof that the L76K implements stationary
+timing, nor that survey-in has finished.
 
 ### PPS configuration (CFG-TP)
 
 CFG-TP is independent of CFG-TMODE and TIM-TP. GET polls the 16-byte
-configuration; POST requires all seven fields in the GET response, in
-native CASIC units:
+configuration; POST accepts any subset of the fields below, in native
+CASIC units:
 
 | Field | Wire type | Values |
 |---|---|---|
@@ -798,24 +804,21 @@ native CASIC units:
 The wider CASIC specification defines these codes; actual support is
 receiver/firmware dependent. An HTTP 200 confirms a checksum-verified
 ACK-ACK for 06 03, not actual PPS output or timing accuracy.
-Unknown, incomplete, duplicate, nonnumeric or out-of-range fields return
-400. Receiver rejection/timeout/unavailability use the same error status
-codes as CFG-TMODE. Partial objects are deliberately not accepted:
-read the existing configuration and modify only the desired field before
-sending the full object, preserving the other settings.
+Unknown, duplicate, nonnumeric or out-of-range fields return 400.
+Receiver rejection/timeout/unavailability use the same error status
+codes as CFG-TMODE. Updating the interval or width validates their
+relationship against the current configuration; other fields are preserved.
 
 ```sh
-# Save the receiver's current settings locally.
-curl -fsS "$base/gnss/cfg-tp" > cfg-tp-original.json
+# Change only the pulse generation mode to auto-maintain.
+echo '{ "enable": 2 }' | POST -c 'application/json' "$base/gnss/cfg-tp"
 
-# Example: change only the pulse generation mode to auto-maintain.
-jq -c '.enable = 2' cfg-tp-original.json | \
-    curl -fsS -H 'Content-Type: application/json' --data-binary @- "$base/gnss/cfg-tp"
-curl -fsS "$base/gnss/cfg-tp"
-
-# Restore the original configuration.
+# Or use curl.
 curl -fsS -H 'Content-Type: application/json' \
-    --data-binary @cfg-tp-original.json "$base/gnss/cfg-tp"
+    -d '{"enable":2}' "$base/gnss/cfg-tp"
+
+# Return to fix-only pulse generation.
+echo '{ "enable": 3 }' | POST -c 'application/json' "$base/gnss/cfg-tp"
 ```
 
 No CFG-CFG save or receiver reset is sent. The firmware still expects

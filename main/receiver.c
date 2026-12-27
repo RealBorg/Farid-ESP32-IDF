@@ -365,21 +365,15 @@ const char *gnss_query(const char *name, uint8_t out[CASIC_PAYLOAD_BYTES], size_
     return exchange_gnss(&req, out, size);
 }
 
-const char *gnss_set_tmode(const casic_tmode_t *mode)
+const char *gnss_write_config(casic_query_t query, const uint8_t *payload, size_t size)
 {
-    poll_request_t req = {.query = CASIC_SET_TMODE};
-    req.frame_size = casic_tmode_request(mode, req.frame);
+    const casic_config_t *cfg = casic_config(query);
+    if (!cfg || query != cfg->query)
+        return "unknown GNSS configuration";
+    poll_request_t req = {.query = cfg->write};
+    req.frame_size = casic_config_request(cfg, payload, size, req.frame);
     if (!req.frame_size)
-        return "invalid CFG-TMODE configuration";
-    return exchange_gnss(&req, NULL, NULL);
-}
-
-const char *gnss_set_tp(const casic_tp_t *tp)
-{
-    poll_request_t req = {.query = CASIC_SET_TP};
-    req.frame_size = casic_tp_request(tp, req.frame);
-    if (!req.frame_size)
-        return "invalid CFG-TP configuration";
+        return "invalid CASIC configuration length";
     return exchange_gnss(&req, NULL, NULL);
 }
 
