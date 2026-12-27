@@ -1,5 +1,4 @@
 #include "timing.h"
-#include "casic.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,46 +30,6 @@ static int64_t midnight(int y, int m, int d)
     }
     return 0;
 }
-// NAV-TIMEUTC reports time variance in range squared (scale 1/c^2).
-// Zero is also reported when the receiver has no accuracy estimate.
-bool gnss_timeutc(receiver_t *r, const uint8_t *p, size_t len, int64_t tick)
-{
-    if (p && len == 24 && (p[21] & 7) == 7) {
-        double variance = casic_r4(p + 4);
-        double sigma = ceil(sqrt(variance) * (1e9 / 299792458.0));
-        int64_t day = midnight(casic_u16(p + 14), p[16], p[17]);
-        if (variance > 0 && isfinite(sigma) && sigma <= UINT32_MAX &&
-            day && p[18] < 24 && p[19] < 60 && p[20] < 60 &&
-            casic_u16(p + 12) < 1000) {
-            r->timeutc_tick = tick;
-            r->timeutc_epoch = day + p[18] * 3600 + p[19] * 60 + p[20];
-            // Retain the existing receiver noise floor; the estimate is not
-            // an independent measurement of the electrical PPS output.
-            r->timeutc_sigma_ns = sigma < 20 ? 20 : (uint32_t)sigma;
-            return false;
-        }
-    }
-    r->timeutc_tick = r->timeutc_epoch = 0;
-    r->timeutc_sigma_ns = 0;
-    if (!r->pps_time_only)
-        return false;
-    bool changed = r->pulse_map.pairs || !r->pulse_map.pps_invalid;
-    r->pulse_map.pairs = 0;
-    r->pulse_map.pps_invalid = true;
-    r->pps_input_ns = 0;
-    return changed;
-}
-
-static uint32_t timing_sigma(const receiver_t *r)
-{
-    // One-shot reports may arrive before or after their NMEA block. Require
-    // both a recent UART receipt and a matching/recent advancing UTC label.
-    if (!r->timeutc_sigma_ns || llabs(r->date_tick - r->timeutc_tick) > 2500000 ||
-        r->date < r->timeutc_epoch || r->date - r->timeutc_epoch > 2)
-        return 0;
-    return r->timeutc_sigma_ns;
-}
-
 void pulse_ns(receiver_t *r, int64_t ns)
 {
     int64_t t = (ns + 500) / 1000;
@@ -103,25 +62,15 @@ static void pair_time(receiver_t *r)
     // A previous class retains its fit, but cannot keep serving stale quality.
     for (unsigned i = 0; i < PPS - COARSE; i++)
         r->serial[i].map.satellite = false;
-    // The usual positioning path remains unchanged. In a timing-only fix,
-    // a fresh NAV-TIMEUTC solution can instead qualify the dated PPS.
-    r->nmea_3d = fix == 3;
-    uint32_t sigma = r->nmea_3d ? 20 : timing_sigma(r);
-    bool time_only = !r->nmea_3d && sigma != 0;
-    if (r->pps_time_only != time_only) {
-        // Requalify after changing the timing evidence / position constraint.
-        r->pulse_map.pairs = 0;
-        r->pulse_map.pps_invalid = true;
-    }
-    r->pps_time_only = time_only;
-    r->pps_input_ns = sigma;
-    if (!sigma)
-        r->pulse_map.pps_invalid = true;
+    // Date the hardware pulse independently of the NMEA position class.
+    // The receiver's PPS output and the matched calendar label are trusted;
+    // 20 ns remains the provisional receiver noise model, not a measurement.
+    r->pps_input_ns = 20;
     int64_t utc = r->date * SECOND + r->frac + r->wire + r->calibration;
     int64_t edge = r->gga_edge, lag = tick - edge;
     int64_t extra = lag - r->wire - r->frac;
     // Do not assign a buffered sentence to a newer pulse during date parsing.
-    if (edge && r->pps_input_ns && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
+    if (edge && r->frac <= 10000 && lag >= 0 && lag <= 950000 &&
         llabs(extra) <= 250000) {
         int64_t dt = edge - r->paired;
         if (r->pulse_map.pairs && r->date == r->paired_epoch + 1 && dt >= 950000 && dt <= 1050000) {

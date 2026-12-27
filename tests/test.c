@@ -99,24 +99,6 @@ static void lock(void)
     assert(llabs(utc_at(r.pulse_map, 6 * SECOND) - 1709164805LL * SECOND) < 500);
 }
 
-static bool timeutc(receiver_t *r, int sec, unsigned valid, float variance, int64_t tick)
-{
-    uint8_t payload[24] = {0};
-    uint32_t bits;
-    memcpy(&bits, &variance, sizeof bits);
-    for (unsigned i = 0; i < 4; i++)
-        payload[4 + i] = bits >> (8 * i);
-    payload[14] = 2026 & 255;
-    payload[15] = 2026 >> 8;
-    payload[16] = 12;
-    payload[17] = 27;
-    payload[18] = 17;
-    payload[19] = 9;
-    payload[20] = sec;
-    payload[21] = valid;
-    return gnss_timeutc(r, payload, sizeof payload, tick);
-}
-
 static void timing_block(receiver_t *r, int sec, int64_t edge, bool capture)
 {
     char line[128];
@@ -124,7 +106,10 @@ static void timing_block(receiver_t *r, int sec, int64_t edge, bool capture)
         pulse(r, edge);
     snprintf(line, sizeof line, "GNGGA,1709%02d.000,,,,,0,00,25.5,,,,,,", sec);
     assert(feed(r, line, edge + 80000));
-    snprintf(line, sizeof line, "GNRMC,1709%02d.000,V,,,,,,,271226,,,N,V", sec);
+    if (sec % 2)
+        snprintf(line, sizeof line, "GNRMC,1709%02d.000,V,,,,,,,271226,,,N,V", sec);
+    else
+        snprintf(line, sizeof line, "GNZDA,1709%02d.000,27,12,2026,00,00", sec);
     assert(feed(r, line, edge + 100000));
 }
 
@@ -132,48 +117,38 @@ static void timing_only(void)
 {
     receiver_t r = {.baud = 115200};
     pulse(&r, SECOND);
-    // NAV-TIMEUTC from the prior block may be received after its NMEA date.
+    // Acquire with no position fix, no GSV signal and invalid RMC navigation
+    // status. Both RMC and ZDA can provide the matching calendar label.
     for (int i = 1; i <= 3; i++) {
         int64_t edge = (i + 1) * SECOND;
-        assert(!timeutc(&r, i - 1, 7, 109.18837f, edge - 100000));
         timing_block(&r, i, edge, true);
-        assert(!r.nmea_3d && r.pps_time_only);
+        assert(!r.fixed && !r.dimension && !r.signal);
         assert(r.pulse_map.pairs == (unsigned)i);
         assert(fresh(r.pulse_map, edge + 100000) == (i == 3));
     }
-    assert(r.pulse_map.source == PPS && r.pulse_map.pps_input_ns == 35);
+    assert(r.pulse_map.source == PPS && r.pulse_map.pps_input_ns == 20);
+    assert(r.serial[COARSE - COARSE].map.samples == 3);
     assert(!fresh(r.serial[COARSE - COARSE].map, 4100000));
 
-    // The L76K's expired leap correction (valid=3) is not valid UTC.
-    assert(timeutc(&r, 3, 3, 109.18837f, 4200000));
-    assert(!fresh(r.pulse_map, 4200000) && !r.pulse_map.pairs);
-    timing_block(&r, 4, 5 * SECOND, true);
-    assert(!r.pulse_map.pairs);
-    assert(!timeutc(&r, 5, 7, 0, 6 * SECOND));
-    timing_block(&r, 5, 6 * SECOND, true);
-    assert(!r.pulse_map.pairs); // zero variance is unavailable, not perfect
+    // A missing physical pulse withdraws qualification, even with dated NMEA.
+    timing_block(&r, 4, 5 * SECOND, false);
+    assert(!fresh(r.pulse_map, 5100000) && !r.pulse_map.pairs);
+    for (int i = 5; i <= 8; i++)
+        timing_block(&r, i, (i + 1) * SECOND, true);
+    assert(fresh(r.pulse_map, 9100000) && r.pulse_map.pairs == 3);
 
-    // A valid but contradictory calendar label cannot date pulses.
-    assert(!timeutc(&r, 0, 7, 109.18837f, 7 * SECOND));
-    timing_block(&r, 6, 7 * SECOND, true);
-    assert(!r.pulse_map.pairs);
-    assert(!timeutc(&r, 7, 7, 109.18837f, 8 * SECOND - 100000));
-    timing_block(&r, 7, 8 * SECOND, true);
-    assert(r.pulse_map.pairs == 1);
-    timing_block(&r, 8, 9 * SECOND, true);
-    assert(r.pulse_map.pairs == 2);
-    // After 2.5 s without a fresh report, do not acquire a clock.
-    timing_block(&r, 10, 11 * SECOND, true);
-    assert(!r.pulse_map.pairs && !fresh(r.pulse_map, 11100000));
-
-    for (int i = 11; i <= 14; i++) {
+    // GGA and a contradictory date sentence must not advance the PPS map.
+    int64_t last = r.pulse_map.tick;
+    for (int i = 9; i <= 11; i++) {
+        char line[128];
         int64_t edge = (i + 1) * SECOND;
-        assert(!timeutc(&r, i, 7, 109.18837f, edge - 10000));
-        timing_block(&r, i, edge, true);
+        pulse(&r, edge);
+        snprintf(line, sizeof line, "GNGGA,1709%02d.000,,,,,0,00,25.5,,,,,,", i);
+        assert(feed(&r, line, edge + 80000));
+        assert(feed(&r, "GNZDA,170900.000,27,12,2026,00,00", edge + 100000));
+        assert(r.pulse_map.tick == last);
     }
-    assert(fresh(r.pulse_map, 15100000) && r.pulse_map.pairs == 3);
-    timing_block(&r, 15, 16 * SECOND, false);
-    assert(!fresh(r.pulse_map, 16100000) && !r.pulse_map.pairs);
+    assert(!fresh(r.pulse_map, 12100000));
 }
 
 static void concurrent(void)
@@ -218,7 +193,9 @@ static void quality(void)
             assert(feed(&r, "GPGSV,1,1,01,01,44,132,27,1", edge + 85000));
         snprintf(buf, sizeof buf, "GNZDA,00000%d,29,02,2024", i);
         assert(feed(&r, buf, edge + 90000));
-        assert(!r.pulse_map.samples); // only one isolated 3D observation
+        // The same PPS lock survives RTC, SAT, 2D and 3D class changes.
+        assert(r.pulse_map.samples == (unsigned)(i < 3 ? 0 : i - 2));
+        assert(fresh(r.pulse_map, edge + 90000) == (i >= 3));
     }
     assert(r.serial[COARSE-COARSE].map.samples == 1);
     assert(r.serial[SIGNAL-COARSE].map.samples == 5);

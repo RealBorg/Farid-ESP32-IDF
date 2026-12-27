@@ -305,7 +305,7 @@ static void finish_block(void)
 typedef struct {
     casic_query_t query;
     int64_t deadline;
-    bool acknowledged, internal;
+    bool acknowledged;
     uint8_t frame[CASIC_REQUEST_BYTES];
     unsigned frame_size;
 } poll_request_t;
@@ -319,7 +319,6 @@ static QueueHandle_t requests, results;
 static SemaphoreHandle_t query_lock;
 static poll_request_t active;
 static casic_parser_t binary;
-static int64_t next_timeutc;
 
 static const char *exchange_gnss(poll_request_t *req, uint8_t *out, size_t *size)
 {
@@ -331,8 +330,7 @@ static const char *exchange_gnss(poll_request_t *req, uint8_t *out, size_t *size
         return "GNSS task unavailable";
     if (xSemaphoreTake(query_lock, 0) != pdTRUE)
         return "GNSS busy";
-    // Allow an in-flight internal timing poll to finish first.
-    req->deadline = esp_timer_get_time() + 4 * SECOND;
+    req->deadline = esp_timer_get_time() + 2 * SECOND;
     const char *error = "GNSS busy";
     if (xQueueSend(requests, req, 0) == pdTRUE) {
         poll_result_t result;
@@ -386,25 +384,7 @@ static void finish_query(const char *error)
         result.size = binary.bytes[2];
         memcpy(result.payload, binary.bytes + 6, result.size);
     }
-    bool changed = false;
-    if (active.query == CASIC_NAV_TIMEUTC) {
-        changed = gnss_timeutc(&receiver, error ? NULL : result.payload,
-                               error ? 0 : result.size, esp_timer_get_time());
-        if (active.internal && error)
-            next_timeutc = esp_timer_get_time() + 3 * SECOND;
-    } else if (!error && casic_is_write(active.query)) {
-        // A pulse/timing configuration change invalidates earlier evidence.
-        changed = gnss_timeutc(&receiver, NULL, 0, esp_timer_get_time());
-        next_timeutc = 0;
-    }
-    if (changed) {
-        portENTER_CRITICAL(&guard);
-        edges = 0;
-        portEXIT_CRITICAL(&guard);
-        publish_local();
-    }
-    if (!active.internal)
-        xQueueOverwrite(results, &result);
+    xQueueOverwrite(results, &result);
     active.deadline = 0;
 }
 
@@ -418,19 +398,8 @@ static void poll_gnss(bool ready, int64_t now)
                      : casic_oneshot(active.query) ? "CASIC one-shot timeout"
                      : "CASIC timeout (check gnss rate for binary support)");
     }
-    if (active.deadline)
+    if (active.deadline || xQueueReceive(requests, &active, 0) != pdTRUE)
         return;
-    // External USB/HTTP requests take priority. Otherwise poll UTC accuracy
-    // in the absence of a 3D fix. Never change the receiver's streaming rates.
-    if (xQueueReceive(requests, &active, 0) != pdTRUE) {
-        if (!ready || !aligned || !channel_enabled || receiver.nmea_3d ||
-            now < next_timeutc)
-            return;
-        active = (poll_request_t){.query = CASIC_NAV_TIMEUTC, .internal = true,
-                                  .deadline = now + 1800000};
-        active.frame_size = casic_request(active.query, active.frame);
-        next_timeutc = now + SECOND;
-    }
     if (!ready || active.deadline <= now)
         finish_query("GNSS UART not ready");
     else if (!active.frame_size ||
@@ -458,7 +427,6 @@ static void uart_task(void *arg)
             if (active.deadline)
                 finish_query("GNSS asleep");
             binary.used = 0;
-            next_timeutc = 0;
             gpio_set_level(40, 0);
             used = 0;
             memset(&pending, 0, sizeof pending);
@@ -502,14 +470,6 @@ static void uart_task(void *arg)
             ready = false;
             used = 0;
             memset(&pending, 0, sizeof pending);
-            if (gnss_timeutc(&receiver, NULL, 0, now)) {
-                portENTER_CRITICAL(&guard);
-                edges = 0;
-                portEXIT_CRITICAL(&guard);
-                publish_local();
-            }
-            receiver.nmea_3d = false;
-            next_timeutc = 0;
             deadline = now + 3500000;
             note("NMEA lost; reacquiring UART");
         }

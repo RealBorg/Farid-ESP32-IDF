@@ -69,10 +69,7 @@ typedef struct {
     int64_t date, date_tick, gga_tick, gga_edge, processed_tick, processed_epoch;
     int64_t edge_ns, previous_ns, gga_edge_ns, paired_ns;
     int tod, date_tod, frac, wire, bias, baud, calibration;
-    bool fixed, nmea_3d, pps_time_only;
-    // A validated CASIC UTC solution can qualify PPS without a position fix.
-    int64_t timeutc_tick, timeutc_epoch;
-    uint32_t timeutc_sigma_ns;
+    bool fixed;
     unsigned dimension;
     uint32_t pps_input_ns, capture_quantum_ns;
 } receiver_t;
@@ -91,9 +88,6 @@ void clock_rephase(clock_fit_t *f, int64_t tick, int64_t offset, double fraction
 size_t valid_nmea(const char *line, size_t len);
 unsigned nmea_fields(const char *line, size_t len, char buf[251], const char *fields[32]);
 bool sentence(receiver_t *r, const char *line, size_t len, int64_t tick);
-// Ingest a checksum-verified NAV-TIMEUTC payload, or NULL to invalidate it.
-// Returns true if an already qualified/pairing timing-only PPS was withdrawn.
-bool gnss_timeutc(receiver_t *r, const uint8_t *payload, size_t len, int64_t tick);
 extern int ntp_precision;
 void measure_precision(int64_t (*read_tick)(void));
 const char *ntp_reference(const mapping_t *m, int64_t tick);
