@@ -99,6 +99,83 @@ static void lock(void)
     assert(llabs(utc_at(r.pulse_map, 6 * SECOND) - 1709164805LL * SECOND) < 500);
 }
 
+static bool timeutc(receiver_t *r, int sec, unsigned valid, float variance, int64_t tick)
+{
+    uint8_t payload[24] = {0};
+    uint32_t bits;
+    memcpy(&bits, &variance, sizeof bits);
+    for (unsigned i = 0; i < 4; i++)
+        payload[4 + i] = bits >> (8 * i);
+    payload[14] = 2026 & 255;
+    payload[15] = 2026 >> 8;
+    payload[16] = 12;
+    payload[17] = 27;
+    payload[18] = 17;
+    payload[19] = 9;
+    payload[20] = sec;
+    payload[21] = valid;
+    return gnss_timeutc(r, payload, sizeof payload, tick);
+}
+
+static void timing_block(receiver_t *r, int sec, int64_t edge, bool capture)
+{
+    char line[128];
+    if (capture)
+        pulse(r, edge);
+    snprintf(line, sizeof line, "GNGGA,1709%02d.000,,,,,0,00,25.5,,,,,,", sec);
+    assert(feed(r, line, edge + 80000));
+    snprintf(line, sizeof line, "GNRMC,1709%02d.000,V,,,,,,,271226,,,N,V", sec);
+    assert(feed(r, line, edge + 100000));
+}
+
+static void timing_only(void)
+{
+    receiver_t r = {.baud = 115200};
+    pulse(&r, SECOND);
+    // NAV-TIMEUTC from the prior block may be received after its NMEA date.
+    for (int i = 1; i <= 3; i++) {
+        int64_t edge = (i + 1) * SECOND;
+        assert(!timeutc(&r, i - 1, 7, 109.18837f, edge - 100000));
+        timing_block(&r, i, edge, true);
+        assert(!r.nmea_3d && r.pps_time_only);
+        assert(r.pulse_map.pairs == (unsigned)i);
+        assert(fresh(r.pulse_map, edge + 100000) == (i == 3));
+    }
+    assert(r.pulse_map.source == PPS && r.pulse_map.pps_input_ns == 35);
+    assert(!fresh(r.serial[COARSE - COARSE].map, 4100000));
+
+    // The L76K's expired leap correction (valid=3) is not valid UTC.
+    assert(timeutc(&r, 3, 3, 109.18837f, 4200000));
+    assert(!fresh(r.pulse_map, 4200000) && !r.pulse_map.pairs);
+    timing_block(&r, 4, 5 * SECOND, true);
+    assert(!r.pulse_map.pairs);
+    assert(!timeutc(&r, 5, 7, 0, 6 * SECOND));
+    timing_block(&r, 5, 6 * SECOND, true);
+    assert(!r.pulse_map.pairs); // zero variance is unavailable, not perfect
+
+    // A valid but contradictory calendar label cannot date pulses.
+    assert(!timeutc(&r, 0, 7, 109.18837f, 7 * SECOND));
+    timing_block(&r, 6, 7 * SECOND, true);
+    assert(!r.pulse_map.pairs);
+    assert(!timeutc(&r, 7, 7, 109.18837f, 8 * SECOND - 100000));
+    timing_block(&r, 7, 8 * SECOND, true);
+    assert(r.pulse_map.pairs == 1);
+    timing_block(&r, 8, 9 * SECOND, true);
+    assert(r.pulse_map.pairs == 2);
+    // After 2.5 s without a fresh report, do not acquire a clock.
+    timing_block(&r, 10, 11 * SECOND, true);
+    assert(!r.pulse_map.pairs && !fresh(r.pulse_map, 11100000));
+
+    for (int i = 11; i <= 14; i++) {
+        int64_t edge = (i + 1) * SECOND;
+        assert(!timeutc(&r, i, 7, 109.18837f, edge - 10000));
+        timing_block(&r, i, edge, true);
+    }
+    assert(fresh(r.pulse_map, 15100000) && r.pulse_map.pairs == 3);
+    timing_block(&r, 15, 16 * SECOND, false);
+    assert(!fresh(r.pulse_map, 16100000) && !r.pulse_map.pairs);
+}
+
 static void concurrent(void)
 {
     receiver_t r = {.bias = 45000, .baud = 115200};
@@ -385,6 +462,7 @@ int main(void)
     configured_uart();
     lock();
     quality();
+    timing_only();
     filter();
     discontinuity();
     concurrent();

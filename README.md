@@ -599,7 +599,7 @@ curl http://192.168.1.106/time_stat.json
 | 2 | NMEA_SAT | Positive GSV SNR without a qualified fix |
 | 3 | NMEA_2D | Valid GGA and 2D GSA |
 | 4 | NMEA_3D | Valid GGA and 3D GSA |
-| 5 | NMEA_PPS | Three consecutive plausible 3D timestamps paired with hardware pulses |
+| 5 | NMEA_PPS | Three consecutive qualified UTC timestamps paired with hardware pulses |
 | 6 | LoRa | Interleaved LoRa broadcast client |
 | 7 | NTP | IPv4 unicast client |
 | — | HOLDOVER | Coasting since PPS, or no matched timing observation for over two seconds |
@@ -822,10 +822,11 @@ echo '{ "enable": 3 }' | POST -c 'application/json' "$base/gnss/cfg-tp"
 ```
 
 No CFG-CFG save or receiver reset is sent. The firmware still expects
-1 Hz rising PPS edges and a qualified 3D fix. Changing interval, polarity,
-time reference or delay can affect timekeeping; a free-running/maintained
-PPS is not necessarily accurate UTC. Neither endpoint changes the ESP32
-clock estimator, PPS qualification or correction algorithm.
+1 Hz rising PPS edges and qualified UTC timing (either a 3D fix or a
+fresh valid NAV-TIMEUTC solution). Changing interval, polarity, time
+reference or delay can affect timekeeping; a free-running/maintained PPS
+is not necessarily accurate UTC. Neither endpoint forces the ESP32 to
+accept unqualified pulses.
 
 These are LAN administration endpoints: the HTTP server does not
 authenticate GNSS requests. Do not expose them to untrusted networks.
@@ -838,15 +839,29 @@ Each class retains its own phase window, frequency fit, sample count and
 uncertainty when the receiver changes class. Only the current class is
 eligible for synchronized service. RTC is diagnostic and always unsynchronized.
 
-With GPIO41 enabled, a 3D block can also date a pulse. Three consecutive
-valid associations establish NMEA_PPS. Losing the 3D qualification or
-missing the pulse immediately withdraws that reference. The provisional
-10 ns receiver sigma is a modeling assumption, not measured accuracy.
+With GPIO41 enabled, a 3D block can also date a pulse, using a provisional
+20 ns receiver sigma. When there is no 3D fix, the UART task automatically
+requests NAV-TIMEUTC about once per second (one-shot CFG-MSG; no change to
+periodic output). USB/HTTP queries take priority over new background polls.
+A complete UTC validity mask (bits 0–2), finite positive time variance and
+a recent UTC label matching the current or preceding two NMEA seconds
+qualify PPS independently of position. Reports more than 2.5 s old,
+unavailable accuracy (zero), expired leap-second correction or contradictory
+calendar labels cannot qualify. The receiver sigma is the larger of 20 ns
+and the reported range variance's square root divided by the speed of light,
+rounded up to nanoseconds. This is a receiver estimate, not measured PPS
+accuracy; fixed or surveyed position errors can still bias timing.
+
+Three consecutive valid associations establish NMEA_PPS in either case.
+A change between 3D and timing-only qualification requires requalification;
+losing timing validity or missing the pulse withdraws that reference.
+Inspect /observations.json to distinguish raw PPS captures from qualified
+UTC associations. The NMEA position/track and serial clock classification
+remain independent of timing-only PPS.
 
 The filter adds receiver variance to edge noise. Capture rounding and
 alignment contribute additional uncertainty. NTP dispersion retains at
-least three times the receiver sigma. Only 3D observations update oscillator
-wander and receiver latency calibration. Quality changes trigger reranking.
+least three times the receiver sigma. Quality changes trigger reranking.
 
 On PPS loss with live NMEA and no learned offset for that mode, the firmware projects both mappings to the
 handoff tick and adds their signed difference to the served NMEA copy.
